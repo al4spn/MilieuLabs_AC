@@ -228,31 +228,35 @@ class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
 
     async def async_set_temperature(self, **kwargs) -> None:
         """Handle a setpoint change from the UI."""
-        # Single-target modes (HEAT / COOL / DRY)
-        temp = kwargs.get("temperature")
-        if temp is not None:
-            mode = self._system_mode
-            if mode == "USER_HEATING":
-                key = ZONE_HEAT_KEY
-            elif mode == "USER_DRY":
-                key = ZONE_DRY_KEY  # userDrySetPoint_dC
-            else:
-                key = ZONE_COOL_KEY
-            await self.coordinator.async_publish_zone_setpoint(
-                self._zone_id, key, float(temp)
-            )
-            return
-        # Range mode (HEAT_COOL / AUTO) – writes autoRange keys
-        low = kwargs.get("target_temp_low")
-        high = kwargs.get("target_temp_high")
-        if low is not None:
-            await self.coordinator.async_publish_zone_setpoint(
-                self._zone_id, ZONE_RANGE_COOL_KEY, float(low)
-            )
-        if high is not None:
-            await self.coordinator.async_publish_zone_setpoint(
-                self._zone_id, ZONE_RANGE_HEAT_KEY, float(high)
-            )
+        try:
+            # Single-target modes (HEAT / COOL / DRY)
+            temp = kwargs.get("temperature")
+            if temp is not None:
+                mode = self._system_mode
+                if mode == "USER_HEATING":
+                    key = ZONE_HEAT_KEY
+                elif mode == "USER_DRY":
+                    key = ZONE_DRY_KEY  # userDrySetPoint_dC
+                else:
+                    key = ZONE_COOL_KEY
+                await self.coordinator.async_publish_zone_setpoint(
+                    self._zone_id, key, float(temp)
+                )
+                return
+            # Range mode (HEAT_COOL / AUTO) – writes autoRange keys
+            low = kwargs.get("target_temp_low")
+            high = kwargs.get("target_temp_high")
+            if low is not None:
+                await self.coordinator.async_publish_zone_setpoint(
+                    self._zone_id, ZONE_RANGE_COOL_KEY, float(low)
+                )
+            if high is not None:
+                await self.coordinator.async_publish_zone_setpoint(
+                    self._zone_id, ZONE_RANGE_HEAT_KEY, float(high)
+                )
+        except Exception:
+            self.async_write_ha_state()
+            raise
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Turn the zone on (HEAT_COOL) or off (OFF) via the shadow state field."""
@@ -261,9 +265,13 @@ class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
             "Setting zone %s hvac_mode=%s -> state=%s",
             self._zone_id, hvac_mode, shadow_state,
         )
-        await self.coordinator.async_publish_zone_desired(
-            self._zone_id, {"state": shadow_state}
-        )
+        try:
+            await self.coordinator.async_publish_zone_desired(
+                self._zone_id, {"state": shadow_state}
+            )
+        except Exception:
+            self.async_write_ha_state()
+            raise
 
     async def async_toggle(self) -> None:
         """Toggle the zone between OFF and ON (AUTO)."""
@@ -481,8 +489,12 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
                 )
 
         # Publish to heads (propagates to zones) and user together
-        await self.coordinator.async_publish_head_mode(user_mode)
-        await self.coordinator.async_publish_user_settings(user_fields)
+        try:
+            await self.coordinator.async_publish_head_mode(user_mode)
+            await self.coordinator.async_publish_user_settings(user_fields)
+        except Exception:
+            self.async_write_ha_state()
+            raise
 
         # Remember last non-OFF mode for toggle
         if hvac_mode != HVACMode.OFF:
@@ -502,9 +514,13 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
         if shadow_fan is None:
             _LOGGER.warning("No shadow fan mapping for HA fan mode '%s'", fan_mode)
             return
-        await self.coordinator.async_publish_user_settings(
-            {"userFanSpeed": shadow_fan, "fanMode": shadow_fan}
-        )
+        try:
+            await self.coordinator.async_publish_user_settings(
+                {"userFanSpeed": shadow_fan, "fanMode": shadow_fan}
+            )
+        except Exception:
+            self.async_write_ha_state()
+            raise
 
     async def async_set_temperature(self, **kwargs) -> None:
         """Publish cool/heat/dry setpoints to the user shadow."""
@@ -528,7 +544,11 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
             if high is not None:
                 fields[USER_RANGE_HEAT_KEY] = round(float(high) * 10)
         if fields:
-            await self.coordinator.async_publish_user_settings(fields)
+            try:
+                await self.coordinator.async_publish_user_settings(fields)
+            except Exception:
+                self.async_write_ha_state()
+                raise
 
     @callback
     def _handle_coordinator_update(self) -> None:
