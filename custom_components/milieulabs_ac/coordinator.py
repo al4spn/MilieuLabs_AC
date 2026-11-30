@@ -99,8 +99,30 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         _LOGGER.debug("Milieulabs Coordinator initialized")
 
     async def _async_update_data(self) -> dict:
-        """No polling – all data arrives via MQTT shadow callbacks."""
+        """Periodically re-fetch the shadow to catch state changes missed during MQTT gaps.
+
+        All real-time updates arrive via MQTT push, but if the connection was
+        down when the device changed state (e.g., turned on via the app during
+        the daily SigV4 reconnect window), HA misses that delta and stays stuck
+        at the last known state. Publishing get_shadow every SCAN_INTERVAL
+        ensures HA self-corrects within a few minutes.
+        """
+        if self._shadow_client is not None:
+            try:
+                await self.hass.async_add_executor_job(self._get_shadow_sync)
+            except Exception as err:
+                _LOGGER.debug("Periodic get_shadow failed: %s", err)
         return {}
+
+    def _get_shadow_sync(self) -> None:
+        """Publish a get_shadow request; response arrives in _on_shadow_response."""
+        from awscrt import mqtt
+        from awsiot import iotshadow
+        future = self._shadow_client.publish_get_shadow(
+            request=iotshadow.GetShadowRequest(thing_name=self.lvr_shadow_name),
+            qos=mqtt.QoS.AT_LEAST_ONCE,
+        )
+        future.result(10)
 
     @property
     def hub_fresh(self) -> bool:
