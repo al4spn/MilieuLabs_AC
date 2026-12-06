@@ -388,7 +388,27 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
 
     @property
     def hvac_mode(self) -> HVACMode:
-        return _USER_MODE_TO_HVAC.get(self._user.get("userMode", ""), HVACMode.OFF)
+        user_mode = self._user.get("userMode", "")
+        # user.userMode reflects the last cloud-commanded state and is not
+        # updated when the device is controlled via the physical remote or a
+        # local timer. When it says off but live.on reports the unit is
+        # physically running, infer the actual mode from temperatureControlStatus.
+        if user_mode == "USER_OFF":
+            live = self.coordinator.lvr_reported.get("live", {})
+            if isinstance(live, dict) and live.get("on"):
+                tcs = self.coordinator.lvr_reported.get("temperatureControlStatus", "")
+                _TCS_TO_USER_MODE = {
+                    "ACTIVELY_COOLING": "USER_COOLING",
+                    "ACTIVELY_HEATING": "USER_HEATING",
+                }
+                inferred = _TCS_TO_USER_MODE.get(tcs)
+                if inferred:
+                    _LOGGER.debug(
+                        "live.on=True but userMode=USER_OFF – using temperatureControlStatus=%s → %s",
+                        tcs, inferred,
+                    )
+                    user_mode = inferred
+        return _USER_MODE_TO_HVAC.get(user_mode, HVACMode.OFF)
 
     @property
     def native_target_temperature(self) -> float | None:

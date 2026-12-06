@@ -977,19 +977,24 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                     )
 
         else:
-            # Update contains neither Zone.zones nor ZoneStatus.sensors –
-            # this is normal for shadow updates that only carry other keys
-            # (e.g. temperatureControlStatus or user setpoints).
-            if not user_updated:
+            # Update contains neither Zone.zones nor ZoneStatus.sensors.
+            # This is normal for shadow updates that carry only other keys
+            # (e.g. live state, temperatureControlStatus, or user setpoints).
+            # live.on is the authoritative physical on/off indicator and must
+            # trigger a listener update so the climate entity can reflect the
+            # actual device state even when user.userMode is stale.
+            live_dict = reported.get("live", {})
+            live_updated = isinstance(live_dict, dict) and bool(live_dict)
+            if not user_updated and not live_updated:
                 _LOGGER.debug(
-                    "Shadow update for %s has no zone/sensor/user data – ignoring. "
+                    "Shadow update for %s has no zone/sensor/user/live data – ignoring. "
                     "Top-level keys: %s",
                     self.lvr_shadow_name,
                     list(reported.keys()),
                 )
                 return
             _LOGGER.debug(
-                "Shadow update for %s has only user/capabilities data – notifying listeners.",
+                "Shadow update for %s has only user/capabilities/live data – notifying listeners.",
                 self.lvr_shadow_name,
             )
 
