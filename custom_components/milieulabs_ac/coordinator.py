@@ -591,6 +591,21 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             reported = response.state.reported or {}
             _LOGGER.debug("Shadow reported state for %s: %s", self.lvr_shadow_name, reported)
             self._process_zone_state(reported, is_reported=True)
+
+            # The device may not have echoed its applied state back into `reported`
+            # yet (this device is known not to publish reported reliably). If
+            # `desired` differs from `reported`, it represents a more recent user
+            # intent that the device is already acting on. Processing it here
+            # prevents a brief incorrect state every time the periodic get_shadow
+            # fires: without this, reported→desired takes ~17 s (the shadow delta
+            # round-trip), causing a visible OFF→COOL flip every 5 minutes.
+            desired = response.state.desired or {}
+            if desired:
+                _LOGGER.debug(
+                    "Shadow GET also has desired state for %s – merging to avoid stale-reported flash: keys=%s",
+                    self.lvr_shadow_name, list(desired.keys()),
+                )
+                self._process_zone_state(desired, is_reported=False)
         except Exception as err:
             _LOGGER.error("Error processing shadow response: %s", err, exc_info=True)
 
