@@ -87,6 +87,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         self._shadow_client = None
         self._reconnecting: bool = False   # guard against concurrent reconnect coroutines
         self._shutting_down: bool = False  # set during teardown to suppress post-unload reconnects
+        self._token_refresh_task = None    # background proactive token refresh
         # Lock protecting shared state dicts written on the MQTT thread and
         # read on the HA event loop (zone_data, heads_data, user_data, etc.)
         self._state_lock = asyncio.Lock()
@@ -204,6 +205,19 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 "AWS IoT MQTT connected – subscribed to LVR shadow: %s",
                 self.lvr_shadow_name,
             )
+            # Start proactive token refresh if not already running
+            if self._token_refresh_task is None or self._token_refresh_task.done():
+                if self.config_entry is not None:
+                    self._token_refresh_task = self.config_entry.async_create_background_task(
+                        self.hass,
+                        self._async_proactive_token_refresh(),
+                        "milieulabs_proactive_token_refresh",
+                    )
+                else:
+                    self._token_refresh_task = self.hass.async_create_task(
+                        self._async_proactive_token_refresh(),
+                        name="milieulabs_proactive_token_refresh",
+                    )
         except _TokenExpiredError:
             _LOGGER.warning(
                 "Cognito refresh token expired – triggering re-authentication flow"
@@ -246,6 +260,9 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
     async def async_teardown_mqtt(self) -> None:
         """Disconnect MQTT cleanly on unload."""
         self._shutting_down = True
+        if self._token_refresh_task is not None and not self._token_refresh_task.done():
+            self._token_refresh_task.cancel()
+            self._token_refresh_task = None
         if self._mqtt_connection is not None:
             try:
                 await self.hass.async_add_executor_job(self._teardown_mqtt_sync)
@@ -286,7 +303,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         except Exception:
             return -1.0  # treat as expired on any parse failure
 
-    def _refresh_id_token_if_needed_sync(self) -> None:
+    def _refresh_id_token_if_needed_sync(self, force: bool = False) -> None:
         """Use the Cognito refresh token to obtain a fresh id_token.
 
         Called synchronously from the executor thread just before the IoT
@@ -295,11 +312,16 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         If the current id_token is still valid for more than TOKEN_REFRESH_MARGIN_S
         seconds, the Cognito call is skipped — this lets the integration survive
         a temporary Cognito outage as long as the existing token hasn't expired.
+
+        Args:
+            force: When True, always call Cognito regardless of remaining token
+                   lifetime. Used by the proactive refresh task to ensure token
+                   rotation fires on schedule even when the id_token is still valid.
         """
         TOKEN_REFRESH_MARGIN_S = 300  # refresh if less than 5 min remaining
 
         remaining = self._id_token_expires_in(self.id_token) if self.id_token else -1.0
-        if remaining > TOKEN_REFRESH_MARGIN_S:
+        if not force and remaining > TOKEN_REFRESH_MARGIN_S:
             _LOGGER.debug(
                 "Cognito id_token still valid for %.0f s – skipping refresh", remaining
             )
@@ -344,6 +366,38 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 "Cognito unreachable and id_token has expired – cannot refresh: %s", err
             )
             raise
+
+    async def _async_proactive_token_refresh(self) -> None:
+        """Refresh Cognito tokens every 12 hours, independent of MQTT reconnects.
+
+        The MQTT connection drops every ~24 hours (SigV4 expiry), which normally
+        triggers a token refresh. But if the refresh token's TTL (configured in the
+        Cognito user pool) is shorter than the gap between refreshes, or if MQTT
+        reconnects are delayed, the refresh token expires and forces a full re-auth.
+        Running a dedicated refresh every 12 hours ensures token rotation (if enabled
+        on the pool) keeps the refresh token alive and detects expiry early.
+        """
+        REFRESH_INTERVAL_S = 12 * 3600  # 12 hours
+
+        while not self._shutting_down:
+            await asyncio.sleep(REFRESH_INTERVAL_S)
+            if self._shutting_down:
+                break
+            _LOGGER.debug("Proactive token refresh: forcing Cognito token rotation")
+            try:
+                await self.hass.async_add_executor_job(
+                    lambda: self._refresh_id_token_if_needed_sync(force=True)
+                )
+            except _TokenExpiredError:
+                _LOGGER.warning(
+                    "Proactive token refresh: Cognito refresh token expired – "
+                    "triggering re-authentication"
+                )
+                if self.config_entry is not None:
+                    self.config_entry.async_start_reauth(self.hass)
+                return
+            except Exception as err:
+                _LOGGER.warning("Proactive token refresh failed (will retry in 12 h): %s", err)
 
     def _persist_tokens(self, refresh_token_rotated: bool) -> None:
         """Save the current id_token (and refresh_token if rotated) to the config entry.
