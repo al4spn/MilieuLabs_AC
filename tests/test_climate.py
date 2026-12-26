@@ -60,9 +60,23 @@ async def test_off_does_not_bounce_back(hass, aws, loaded):
     await _update(hass, aws, {"live": {"mode": 3}})
     assert _main(hass).state == "off"
 
-    loaded._off_commanded_at -= 61
+    loaded._off_since -= 61
     await _update(hass, aws, {"live": {"mode": 3}})
     assert _main(hass).state == "cool", "a unit that ignores OFF must show as running"
+
+
+async def test_outside_off_does_not_show_as_cooling(hass, aws, loaded):
+    await _call(hass, "set_hvac_mode", _main(hass), hvac_mode="heat")
+    await _update(
+        hass, aws, {"live": {"on": True}, "temperatureControlStatus": "ACTIVELY_COOLING"}
+    )
+    await _update(hass, aws, {"user": {"userMode": "USER_OFF"}})
+    assert _main(hass).state == "off"
+    assert _main(hass).attributes["last_active_mode"] == "heat"
+
+    loaded._off_since -= 61
+    await _update(hass, aws, {"live": {"mode": 3}})
+    assert _main(hass).state == "cool", "a unit that keeps running must show as running"
 
 
 async def test_mode_change_is_one_message(hass, aws, loaded):

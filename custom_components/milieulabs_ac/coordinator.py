@@ -104,8 +104,8 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         # Serialises Cognito refreshes: reconnect and the 12 h refresh run in
         # separate executor threads and must not both spend the same token.
         self._token_lock = threading.Lock()
-        # Monotonic time of the last OFF we published (see system_user_mode).
-        self._off_commanded_at: float | None = None
+        # Monotonic time userMode last changed to off (see system_user_mode).
+        self._off_since: float | None = None
 
         _LOGGER.debug("Milieulabs Coordinator initialized")
 
@@ -891,6 +891,10 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
 
         # Merge incoming system user settings (Zone.user)
         if isinstance(user_dict, dict) and user_dict:
+            if user_dict.get("userMode") == "USER_OFF" and self.user_data.get(
+                "userMode"
+            ) not in (None, "USER_OFF"):
+                self._off_since = time.monotonic()
             self.user_data = {**self.user_data, **user_dict}
             _LOGGER.debug(
                 "Merged Zone.user settings for %s: %s",
@@ -1103,11 +1107,11 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             )
         if mode != "USER_OFF":
             return mode
-        # live.on lags an OFF we just sent; without this grace period the
+        # live.on lags an OFF, whoever sent it; without this grace period the
         # entity would bounce back on until the unit reports that it stopped.
         if (
-            self._off_commanded_at is not None
-            and time.monotonic() - self._off_commanded_at < OFF_GRACE_S
+            self._off_since is not None
+            and time.monotonic() - self._off_since < OFF_GRACE_S
         ):
             return mode
         live = self.lvr_reported.get("live")
@@ -1134,5 +1138,5 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         if user_mode is not None:
             for head in self.heads_data.values():
                 head["userMode"] = user_mode
-            self._off_commanded_at = time.monotonic() if user_mode == "USER_OFF" else None
+            self._off_since = time.monotonic() if user_mode == "USER_OFF" else None
         self.async_update_listeners()
