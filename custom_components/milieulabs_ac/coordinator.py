@@ -22,7 +22,7 @@ from .const import (
     HUB_SENSOR_BLOCKS,
     SCAN_INTERVAL,
     OFF_GRACE_S,
-    STALE_REPORT_S,
+    CONFIRM_TIMEOUT_S,
     ClientId,
     MQTT_ENDPOINT, AWS_REGION, COGNITO_IDENTITY_POOL_ID, COGNITO_IDP,
 )
@@ -53,6 +53,26 @@ def _leaves(tree: dict, path: tuple = ()):
             yield from _leaves(value, (*path, key))
         else:
             yield (*path, key), value
+
+
+def _from_leaves(leaves: dict[tuple, object]) -> dict:
+    """Rebuild the nested dict that _leaves flattened."""
+    tree: dict = {}
+    for path, value in leaves.items():
+        node = tree
+        for key in path[:-1]:
+            node = node.setdefault(key, {})
+        node[path[-1]] = value
+    return tree
+
+
+class _Change:
+    """A change the unit has not confirmed yet, made by HA or elsewhere."""
+
+    def __init__(self, leaves: dict[tuple, object], attempt: int | None) -> None:
+        self.leaves = dict(leaves)
+        self.attempt = attempt  # None when made outside HA
+        self.cancel_timeout = None
 
 
 class MilieulabsacCoordinator(DataUpdateCoordinator):
@@ -117,9 +137,11 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         self._token_lock = threading.Lock()
         # Monotonic time userMode last changed to off (see system_user_mode).
         self._off_since: float | None = None
-        # Recent commands per field, oldest first, as (monotonic time, value).
-        self._recent_commands: dict[tuple, list[tuple[float, object]]] = {}
-        self._cancel_recheck = None
+        # When the unit confirms a change it overwrites any newer one made in
+        # the meantime. So each field has at most one unconfirmed change, and
+        # later commands wait in _queued, where the newest value wins.
+        self._unconfirmed: dict[tuple, _Change] = {}
+        self._queued: dict[tuple, object] = {}
 
         _LOGGER.debug("Milieulabs Coordinator initialized")
 
@@ -255,9 +277,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         if self._token_refresh_task is not None:
             self._token_refresh_task.cancel()
             self._token_refresh_task = None
-        if self._cancel_recheck is not None:
-            self._cancel_recheck()
-            self._cancel_recheck = None
+        self._forget_changes()
         connection = self._mqtt_connection
         self._mqtt_connection = None
         self._shadow_client = None
@@ -594,6 +614,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         )
         self._mqtt_connection = None
         self._shadow_client = None
+        self._forget_changes()
         if self._reconnecting:
             return
         self._reconnecting = True
@@ -699,25 +720,17 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 return
 
             reported = response.state.reported
+            desired = response.state.desired
+            _LOGGER.debug(
+                "Shadow update for %s: reported=%s desired=%s",
+                self.lvr_shadow_name, reported, desired,
+            )
             if reported:
-                _LOGGER.debug(
-                    "Shadow update_accepted reported keys for %s: %s",
-                    self.lvr_shadow_name, list(reported.keys()),
-                )
+                self._confirm_changes(reported)
                 self._process_zone_state(reported)
-            else:
-                desired = response.state.desired
-                if desired:
-                    _LOGGER.debug(
-                        "Shadow update_accepted (desired-only) for %s: keys=%s",
-                        self.lvr_shadow_name, list(desired.keys()),
-                    )
-                    self._process_zone_state(desired)
-                else:
-                    _LOGGER.debug(
-                        "update_shadow_accepted had no reported or desired state for %s",
-                        self.lvr_shadow_name,
-                    )
+            elif desired:
+                self._note_requested(desired)
+                self._process_zone_state(desired)
         except Exception as err:
             _LOGGER.error("Error processing shadow update: %s", err, exc_info=True)
 
@@ -876,7 +889,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
 
     def _process_zone_state(self, reported: dict) -> None:
         """Merge an LVR shadow update into local state and notify entities."""
-        reported = self._without_stale_reports(reported)
+        reported = self._without_outdated(reported)
         if isinstance(reported, dict):
             # Partial updates may carry only some keys of a nested block, so
             # merge blocks rather than replacing them (live.on would be lost).
@@ -1073,83 +1086,163 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
     # Commands
     # ------------------------------------------------------------------
 
-    def _without_stale_reports(self, state: dict) -> dict:
-        """Drop values from a command that a newer one has already replaced.
-
-        The unit takes a few seconds to report each command, so after two quick
-        changes the report of the first would undo the second. Only values we
-        sent ourselves are dropped; a change made elsewhere goes through.
-        """
-        cutoff = time.monotonic() - STALE_REPORT_S
-        self._recent_commands = {
-            path: recent
-            for path, commands in self._recent_commands.items()
-            if (recent := [c for c in commands if c[0] > cutoff])
-        }
-        stale = {
-            path
-            for path, value in _leaves(state)
-            if (commands := self._recent_commands.get(path))
-            and value != commands[-1][1]
-            and any(value == sent for _, sent in commands[:-1])
-        }
-        if not stale:
+    def _without_outdated(self, state: dict) -> dict:
+        """Drop values that a queued or unconfirmed change is about to replace."""
+        outdated = set()
+        for path, value in _leaves(state):
+            if path in self._queued:
+                expected = self._queued[path]
+            elif path in self._unconfirmed:
+                expected = self._unconfirmed[path].leaves[path]
+            else:
+                continue
+            if value != expected:
+                outdated.add(path)
+        if not outdated:
             return state
-        _LOGGER.debug("Ignoring late reports of replaced commands: %s", stale)
-
-        # Someone may really have changed it back, so check once this settles.
-        if self._cancel_recheck is None:
-            self._cancel_recheck = async_call_later(
-                self.hass, STALE_REPORT_S, self._async_recheck
-            )
+        _LOGGER.debug("Ignoring values about to be replaced: %s", outdated)
 
         def prune(tree: dict, path: tuple = ()) -> dict:
             return {
                 key: prune(value, (*path, key)) if isinstance(value, dict) else value
                 for key, value in tree.items()
-                if (*path, key) not in stale
+                if (*path, key) not in outdated
             }
 
         return prune(state)
 
-    async def _async_recheck(self, _now) -> None:
-        self._cancel_recheck = None
+    def _track(self, change: _Change) -> None:
+        for path in list(change.leaves):
+            self._untrack(path)
+            self._unconfirmed[path] = change
+
+        async def timed_out(_now) -> None:
+            await self._async_unconfirmed(change)
+
+        change.cancel_timeout = async_call_later(self.hass, CONFIRM_TIMEOUT_S, timed_out)
+
+    def _untrack(self, path: tuple) -> None:
+        change = self._unconfirmed.pop(path, None)
+        if change is None:
+            return
+        del change.leaves[path]
+        if not change.leaves:
+            change.cancel_timeout()
+
+    def _forget_changes(self) -> None:
+        self._queued.clear()
+        for path in list(self._unconfirmed):
+            self._untrack(path)
+
+    def _note_requested(self, desired: dict) -> None:
+        """Track a requested change, which may be our own command coming back."""
+        outside = {
+            path: value
+            for path, value in _leaves(desired)
+            if path not in self._unconfirmed
+            or self._unconfirmed[path].leaves[path] != value
+        }
+        if not outside:
+            return
+        if ("user", "userMode") in outside:
+            # The heads follow the system mode, so do not send them ours.
+            for path in [*self._queued, *self._unconfirmed]:
+                if path[-1] == "userMode":
+                    self._queued.pop(path, None)
+                    self._untrack(path)
+        for path in outside:
+            self._queued.pop(path, None)
+        self._track(_Change(outside, attempt=None))
+
+    def _confirm_changes(self, reported: dict) -> None:
+        """Stop tracking changes the unit has reported, and send what waited."""
+        for path, value in _leaves(reported):
+            change = self._unconfirmed.get(path)
+            if change is not None and change.leaves[path] == value:
+                self._untrack(path)
+        if self._queued:
+            self.hass.async_create_task(self._async_send_queued_safely())
+
+    async def _async_unconfirmed(self, change: _Change) -> None:
+        """Handle a change the unit did not confirm in time."""
+        leaves = dict(change.leaves)
+        for path in leaves:
+            self._untrack(path)
+        if change.attempt == 1:
+            # Send it once more, unless a newer value is already waiting. That
+            # one has not been tried yet, so it still gets its own retry.
+            attempt = 1 if self._queued else 2
+            for path, value in leaves.items():
+                self._queued.setdefault(path, value)
+            _LOGGER.debug("Not confirmed by the unit, sending again: %s", leaves)
+            await self._async_send_queued_safely(attempt)
+            return
+        await self._async_send_queued_safely()
         await self.async_refresh()
 
-    async def _async_publish_desired(self, desired: dict) -> None:
-        """Write to the LVR shadow's desired state and wait for the publish ACK."""
-        now = time.monotonic()
-        for path, value in _leaves(desired):
-            self._recent_commands.setdefault(path, []).append((now, value))
-
-        def publish_sync() -> None:
-            from awscrt import mqtt
-            from awsiot import iotshadow
-
-            if self._shadow_client is None:
-                raise HomeAssistantError("Not connected to Milieu Labs")
-
-            self._shadow_client.publish_update_shadow(
-                request=iotshadow.UpdateShadowRequest(
-                    thing_name=self.lvr_shadow_name,
-                    state=iotshadow.ShadowState(desired=desired),
-                ),
-                qos=mqtt.QoS.AT_LEAST_ONCE,
-            ).result(10)
-
-        await self.hass.async_add_executor_job(publish_sync)
+    async def _async_send_queued(self, attempt: int = 1) -> None:
+        """Send everything queued, unless some of it must wait for a confirmation."""
+        if not self._queued or any(path in self._unconfirmed for path in self._queued):
+            return
+        change = _Change(self._queued, attempt)
+        desired = _from_leaves(self._queued)
+        self._queued = {}
+        self._track(change)
+        try:
+            await self.hass.async_add_executor_job(self._publish_desired_sync, desired)
+        except Exception:
+            for path in list(change.leaves):
+                self._untrack(path)
+            raise
         _LOGGER.debug("Published to %s: %s", self.lvr_shadow_name, desired)
+
+    async def _async_send_queued_safely(self, attempt: int = 1) -> None:
+        """Send from the background, where there is no caller to raise to."""
+        try:
+            await self._async_send_queued(attempt)
+        except Exception as err:
+            _LOGGER.warning("Could not send a command to the AC: %s", err)
+            await self.async_refresh()
+
+    def _publish_desired_sync(self, desired: dict) -> None:
+        """Write to the LVR shadow's desired state and wait for the publish ACK."""
+        from awscrt import mqtt
+        from awsiot import iotshadow
+
+        if self._shadow_client is None:
+            raise HomeAssistantError("Not connected to Milieu Labs")
+
+        self._shadow_client.publish_update_shadow(
+            request=iotshadow.UpdateShadowRequest(
+                thing_name=self.lvr_shadow_name,
+                state=iotshadow.ShadowState(desired=desired),
+            ),
+            qos=mqtt.QoS.AT_LEAST_ONCE,
+        ).result(10)
+
+    async def _async_command(self, desired: dict) -> None:
+        """Send a command now, or once the unit confirms the change before it."""
+        self._queued.update(_leaves(desired))
+        try:
+            await self._async_send_queued()
+        except Exception:
+            self.hass.async_create_task(self.async_refresh())
+            raise
+
+    def _require_connection(self) -> None:
+        if self._shadow_client is None:
+            raise HomeAssistantError("Not connected to Milieu Labs")
 
     async def async_publish_zone(self, zone_id: str, fields: dict) -> None:
         """Publish raw zone fields, e.g. ``{'state': 'OFF'}``, and apply them locally."""
-        await self._async_publish_desired({"Zone": {"zones": {zone_id: fields}}})
-
+        self._require_connection()
         zone = self.zone_data.get(zone_id)
         if zone is not None:
             if "state" in fields:
                 zone["zone_state"] = fields["state"]
             zone.setdefault("raw", {}).update(fields)
         self.async_update_listeners()
+        await self._async_command({"Zone": {"zones": {zone_id: fields}}})
 
     @property
     def system_user_mode(self) -> str:
@@ -1191,17 +1284,17 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         A userMode change also goes to every head, in the same message so the
         unit never sees the two disagree.
         """
+        self._require_connection()
         desired: dict = {"user": fields}
         user_mode = fields.get("userMode")
         if user_mode is not None and self.heads_data:
             desired["Zone"] = {
                 "heads": {head_id: {"userMode": user_mode} for head_id in self.heads_data}
             }
-        await self._async_publish_desired(desired)
-
         self.user_data.update(fields)
         if user_mode is not None:
             for head in self.heads_data.values():
                 head["userMode"] = user_mode
             self._off_since = time.monotonic() if user_mode == "USER_OFF" else None
         self.async_update_listeners()
+        await self._async_command(desired)
