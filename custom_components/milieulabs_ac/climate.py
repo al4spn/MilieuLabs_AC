@@ -62,7 +62,7 @@ USER_RANGE_HEAT_KEY = "autoRangeEndSetPoint_dC"
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
-    """Set up the main system climate entity, zone climate entities, and start MQTT."""
+    """Set up the main system climate entity and zone climate entities."""
     _LOGGER.debug("Setting up climate for entry: %s", config_entry.entry_id)
     coordinator = hass.data[DOMAIN][config_entry.entry_id]["coordinator"]
 
@@ -79,9 +79,6 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
     ]
 
     async_add_entities(entities, True)
-
-    # Start MQTT (idempotent - guarded inside the method)
-    await coordinator.async_setup_mqtt()
 
 
 class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
@@ -338,7 +335,7 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
 
     @property
     def _user_mode(self) -> str:
-        return self._user.get("userMode", "")
+        return self.coordinator.system_user_mode
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
@@ -388,27 +385,7 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
 
     @property
     def hvac_mode(self) -> HVACMode:
-        user_mode = self._user.get("userMode", "")
-        # user.userMode reflects the last cloud-commanded state and is not
-        # updated when the device is controlled via the physical remote or a
-        # local timer. When it says off but live.on reports the unit is
-        # physically running, infer the actual mode from temperatureControlStatus.
-        if user_mode == "USER_OFF":
-            live = self.coordinator.lvr_reported.get("live", {})
-            if isinstance(live, dict) and live.get("on"):
-                tcs = self.coordinator.lvr_reported.get("temperatureControlStatus", "")
-                _TCS_TO_USER_MODE = {
-                    "ACTIVELY_COOLING": "USER_COOLING",
-                    "ACTIVELY_HEATING": "USER_HEATING",
-                }
-                inferred = _TCS_TO_USER_MODE.get(tcs)
-                if inferred:
-                    _LOGGER.debug(
-                        "live.on=True but userMode=USER_OFF – using temperatureControlStatus=%s → %s",
-                        tcs, inferred,
-                    )
-                    user_mode = inferred
-        return _USER_MODE_TO_HVAC.get(user_mode, HVACMode.OFF)
+        return _USER_MODE_TO_HVAC.get(self._user_mode, HVACMode.OFF)
 
     @property
     def native_target_temperature(self) -> float | None:
