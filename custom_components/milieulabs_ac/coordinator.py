@@ -1,6 +1,7 @@
 """Coordinator for Milieu Labs AC integration."""
 import logging
 import asyncio
+import threading
 import time
 import boto3
 import uuid as _uuid
@@ -13,10 +14,7 @@ class _TokenExpiredError(Exception):
     """Cognito refresh token has expired – user must re-authenticate."""
 
 
-def _is_socket_timeout(err: Exception) -> bool:
-    """Return True if err is an AWS CRT socket timeout (silent credential rejection)."""
-    return "AWS_IO_SOCKET_TIMEOUT" in str(err)
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from .const import (
     DOMAIN,
     HUB_STALE_AFTER_S,
@@ -29,6 +27,11 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+_STATUS_TO_USER_MODE = {
+    "ACTIVELY_COOLING": "USER_COOLING",
+    "ACTIVELY_HEATING": "USER_HEATING",
+}
 
 
 class MilieulabsacCoordinator(DataUpdateCoordinator):
@@ -88,9 +91,11 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         self._reconnecting: bool = False   # guard against concurrent reconnect coroutines
         self._shutting_down: bool = False  # set during teardown to suppress post-unload reconnects
         self._token_refresh_task = None    # background proactive token refresh
-        # Lock protecting shared state dicts written on the MQTT thread and
-        # read on the HA event loop (zone_data, heads_data, user_data, etc.)
-        self._state_lock = asyncio.Lock()
+        # Serialises Cognito refreshes: reconnect and the 12 h refresh run in
+        # separate executor threads and must not both spend the same token.
+        self._token_lock = threading.Lock()
+        # Monotonic time of the last OFF we published (see system_user_mode).
+        self._off_commanded_at: float | None = None
         # Commands awaiting device confirmation, keyed by "scope:id:field"
         # (e.g. "zone:ZONE_1:userSetCoolSetPoint_dC", "user:userMode").
         # See _async_track_command for the verify/retry/revert lifecycle.
@@ -190,7 +195,11 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
     # ------------------------------------------------------------------
 
     async def async_setup_mqtt(self) -> None:
-        """Connect to AWS IoT and subscribe to LVR shadow for zone data."""
+        """Connect to AWS IoT and subscribe to the LVR and hub shadows.
+
+        Raises on any failure, leaving no connection behind, so the caller can
+        retry. Raises _TokenExpiredError when the user must log in again.
+        """
         if self._mqtt_connection is not None:
             _LOGGER.debug("MQTT already connected – skipping setup")
             return
@@ -199,78 +208,48 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             self.lvr_shadow_name,
             MQTT_ENDPOINT,
         )
-        try:
-            await self.hass.async_add_executor_job(self._setup_mqtt_sync)
-            _LOGGER.info(
-                "AWS IoT MQTT connected – subscribed to LVR shadow: %s",
-                self.lvr_shadow_name,
+        connection, shadow_client, lost = await self.hass.async_add_executor_job(
+            self._setup_mqtt_sync
+        )
+        if self._shutting_down or lost.is_set():
+            await self._async_disconnect(connection)
+            if self._shutting_down:
+                return
+            raise ConnectionError("MQTT connection dropped during setup")
+
+        self._mqtt_connection = connection
+        self._shadow_client = shadow_client
+        _LOGGER.info(
+            "AWS IoT MQTT connected – subscribed to LVR shadow: %s",
+            self.lvr_shadow_name,
+        )
+        if self._token_refresh_task is None or self._token_refresh_task.done():
+            self._token_refresh_task = self.config_entry.async_create_background_task(
+                self.hass,
+                self._async_proactive_token_refresh(),
+                "milieulabs_proactive_token_refresh",
             )
-            # Start proactive token refresh if not already running
-            if self._token_refresh_task is None or self._token_refresh_task.done():
-                if self.config_entry is not None:
-                    self._token_refresh_task = self.config_entry.async_create_background_task(
-                        self.hass,
-                        self._async_proactive_token_refresh(),
-                        "milieulabs_proactive_token_refresh",
-                    )
-                else:
-                    self._token_refresh_task = self.hass.async_create_task(
-                        self._async_proactive_token_refresh(),
-                        name="milieulabs_proactive_token_refresh",
-                    )
-        except _TokenExpiredError:
-            _LOGGER.warning(
-                "Cognito refresh token expired – triggering re-authentication flow"
-            )
-            if self.config_entry is not None:
-                self.config_entry.async_start_reauth(self.hass)
-        except Exception as err:
-            # A socket timeout from the MQTT broker can mean the AWS SigV4
-            # credentials were rejected silently (expired IoT temp creds). Clear
-            # the partially-initialised connection and retry once with a full
-            # Cognito + credential refresh before giving up.
-            if _is_socket_timeout(err) and self._mqtt_connection is not None:
-                _LOGGER.warning(
-                    "MQTT connect timed out – retrying once with fresh credentials"
-                )
-                self._mqtt_connection = None
-                self._shadow_client = None
-                try:
-                    await self.hass.async_add_executor_job(self._setup_mqtt_sync)
-                    _LOGGER.info(
-                        "AWS IoT MQTT connected on retry – subscribed to LVR shadow: %s",
-                        self.lvr_shadow_name,
-                    )
-                    return
-                except _TokenExpiredError:
-                    _LOGGER.warning(
-                        "Cognito refresh token expired on retry – triggering re-authentication flow"
-                    )
-                    if self.config_entry is not None:
-                        self.config_entry.async_start_reauth(self.hass)
-                    return
-                except Exception as retry_err:
-                    _LOGGER.error(
-                        "Failed to start MQTT for zone temperatures: %s", retry_err, exc_info=True
-                    )
-                    raise
-            _LOGGER.error("Failed to start MQTT for zone temperatures: %s", err, exc_info=True)
-            raise
 
     async def async_teardown_mqtt(self) -> None:
         """Disconnect MQTT cleanly on unload."""
         self._shutting_down = True
-        if self._token_refresh_task is not None and not self._token_refresh_task.done():
+        if self._token_refresh_task is not None:
             self._token_refresh_task.cancel()
             self._token_refresh_task = None
-        if self._mqtt_connection is not None:
-            try:
-                await self.hass.async_add_executor_job(self._teardown_mqtt_sync)
-            except Exception as err:
-                _LOGGER.warning("Error disconnecting MQTT: %s", err)
-            finally:
-                self._mqtt_connection = None
-                self._shadow_client = None
+        connection = self._mqtt_connection
+        self._mqtt_connection = None
+        self._shadow_client = None
+        if connection is not None:
+            await self._async_disconnect(connection)
+
+    async def _async_disconnect(self, connection) -> None:
+        """Close a connection, which also stops the SDK's own reconnect loop."""
+        try:
+            await self.hass.async_add_executor_job(
+                lambda: connection.disconnect().result(10)
+            )
+        except Exception as err:
+            _LOGGER.debug("Error disconnecting MQTT: %s", err)
 
     def _get_iot_credentials_sync(self) -> dict:
         """Refresh id_token if needed, then exchange for temporary AWS IoT credentials."""
@@ -318,6 +297,11 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                    lifetime. Used by the proactive refresh task to ensure token
                    rotation fires on schedule even when the id_token is still valid.
         """
+        with self._token_lock:
+            self._refresh_id_token_locked(force)
+
+    def _refresh_id_token_locked(self, force: bool) -> None:
+        """Perform the refresh; the caller holds _token_lock."""
         TOKEN_REFRESH_MARGIN_S = 300  # refresh if less than 5 min remaining
 
         remaining = self._id_token_expires_in(self.id_token) if self.id_token else -1.0
@@ -418,8 +402,13 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
 
         self.hass.loop.call_soon_threadsafe(_update_entry)
 
-    def _setup_mqtt_sync(self) -> None:
-        """Synchronous MQTT / shadow setup – runs in HA executor thread."""
+    def _setup_mqtt_sync(self):
+        """Synchronous MQTT / shadow setup – runs in HA executor thread.
+
+        Returns (connection, shadow_client, lost). ``lost`` is set if the
+        connection drops, so the caller can spot a drop that happened before it
+        took ownership. On failure the connection is closed before raising.
+        """
         from awscrt import auth, mqtt
         from awsiot import mqtt_connection_builder, iotshadow
 
@@ -432,150 +421,167 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             session_token=creds["SessionToken"],
         )
 
-        self._mqtt_connection = mqtt_connection_builder.websockets_with_default_aws_signing(
+        lost = threading.Event()
+
+        def on_interrupted(connection, error, **kwargs) -> None:
+            lost.set()
+            self._from_mqtt_thread(self._on_connection_interrupted)(connection, error)
+
+        connection = mqtt_connection_builder.websockets_with_default_aws_signing(
             endpoint=MQTT_ENDPOINT,
             region=AWS_REGION,
             credentials_provider=credentials_provider,
             client_id=f"ha-milieulabs-{_uuid.uuid4()}",
-            on_connection_interrupted=self._on_connection_interrupted,
+            on_connection_interrupted=on_interrupted,
             on_connection_resumed=self._on_connection_resumed,
             keep_alive_secs=30,
         )
 
-        connect_future = self._mqtt_connection.connect()
-        connect_future.result(30)
-        _LOGGER.debug("MQTT connected to %s", MQTT_ENDPOINT)
+        try:
+            connect_future = connection.connect()
+            connect_future.result(30)
+            _LOGGER.debug("MQTT connected to %s", MQTT_ENDPOINT)
 
-        self._shadow_client = iotshadow.IotShadowClient(self._mqtt_connection)
+            shadow_client = iotshadow.IotShadowClient(connection)
 
-        # Subscribe to shadow get/accepted
-        get_accepted_future, _ = self._shadow_client.subscribe_to_get_shadow_accepted(
-            request=iotshadow.GetShadowSubscriptionRequest(thing_name=self.lvr_shadow_name),
-            qos=QOS,
-            callback=self._on_shadow_response,
-        )
-        get_accepted_future.result(10)
-        _LOGGER.debug("Subscribed to get_shadow_accepted for %s", self.lvr_shadow_name)
+            # Subscribe to shadow get/accepted
+            get_accepted_future, _ = shadow_client.subscribe_to_get_shadow_accepted(
+                request=iotshadow.GetShadowSubscriptionRequest(thing_name=self.lvr_shadow_name),
+                qos=QOS,
+                callback=self._from_mqtt_thread(self._on_shadow_response),
+            )
+            get_accepted_future.result(10)
+            _LOGGER.debug("Subscribed to get_shadow_accepted for %s", self.lvr_shadow_name)
 
-        # Subscribe to shadow get/rejected – tells us if the request failed
-        get_rejected_future, _ = self._shadow_client.subscribe_to_get_shadow_rejected(
-            request=iotshadow.GetShadowSubscriptionRequest(thing_name=self.lvr_shadow_name),
-            qos=QOS,
-            callback=self._on_shadow_rejected,
-        )
-        get_rejected_future.result(10)
-        _LOGGER.debug("Subscribed to get_shadow_rejected for %s", self.lvr_shadow_name)
+            # Subscribe to shadow get/rejected – tells us if the request failed
+            get_rejected_future, _ = shadow_client.subscribe_to_get_shadow_rejected(
+                request=iotshadow.GetShadowSubscriptionRequest(thing_name=self.lvr_shadow_name),
+                qos=QOS,
+                callback=self._from_mqtt_thread(self._on_shadow_rejected),
+            )
+            get_rejected_future.result(10)
+            _LOGGER.debug("Subscribed to get_shadow_rejected for %s", self.lvr_shadow_name)
 
-        # Subscribe to delta updates (desired != reported)
-        update_delta_future, _ = self._shadow_client.subscribe_to_shadow_delta_updated_events(
-            request=iotshadow.ShadowDeltaUpdatedSubscriptionRequest(thing_name=self.lvr_shadow_name),
-            qos=QOS,
-            callback=self._on_shadow_delta,
-        )
-        update_delta_future.result(10)
-        _LOGGER.debug("Subscribed to shadow_delta_updated for %s", self.lvr_shadow_name)
+            # Subscribe to delta updates (desired != reported)
+            update_delta_future, _ = shadow_client.subscribe_to_shadow_delta_updated_events(
+                request=iotshadow.ShadowDeltaUpdatedSubscriptionRequest(thing_name=self.lvr_shadow_name),
+                qos=QOS,
+                callback=self._from_mqtt_thread(self._on_shadow_delta),
+            )
+            update_delta_future.result(10)
+            _LOGGER.debug("Subscribed to shadow_delta_updated for %s", self.lvr_shadow_name)
 
-        # Subscribe to update/accepted – fires whenever the shadow accepts any update
-        # (both our desired publishes and device reported updates).
-        update_accepted_future, _ = self._shadow_client.subscribe_to_update_shadow_accepted(
-            request=iotshadow.UpdateShadowSubscriptionRequest(thing_name=self.lvr_shadow_name),
-            qos=QOS,
-            callback=self._on_shadow_updated,
-        )
-        update_accepted_future.result(10)
-        _LOGGER.debug("Subscribed to update_shadow_accepted for %s", self.lvr_shadow_name)
+            # Subscribe to update/accepted – fires whenever the shadow accepts any update
+            # (both our desired publishes and device reported updates).
+            update_accepted_future, _ = shadow_client.subscribe_to_update_shadow_accepted(
+                request=iotshadow.UpdateShadowSubscriptionRequest(thing_name=self.lvr_shadow_name),
+                qos=QOS,
+                callback=self._from_mqtt_thread(self._on_shadow_updated),
+            )
+            update_accepted_future.result(10)
+            _LOGGER.debug("Subscribed to update_shadow_accepted for %s", self.lvr_shadow_name)
 
-        # Subscribe to update/rejected – fires when our desired-state publish is rejected.
-        update_rejected_future, _ = self._shadow_client.subscribe_to_update_shadow_rejected(
-            request=iotshadow.UpdateShadowSubscriptionRequest(thing_name=self.lvr_shadow_name),
-            qos=QOS,
-            callback=self._on_shadow_update_rejected,
-        )
-        update_rejected_future.result(10)
-        _LOGGER.debug("Subscribed to update_shadow_rejected for %s", self.lvr_shadow_name)
+            # Subscribe to update/rejected – fires when our desired-state publish is rejected.
+            update_rejected_future, _ = shadow_client.subscribe_to_update_shadow_rejected(
+                request=iotshadow.UpdateShadowSubscriptionRequest(thing_name=self.lvr_shadow_name),
+                qos=QOS,
+                callback=self._from_mqtt_thread(self._on_shadow_update_rejected),
+            )
+            update_rejected_future.result(10)
+            _LOGGER.debug("Subscribed to update_shadow_rejected for %s", self.lvr_shadow_name)
 
-        # Request the current LVR shadow state
-        _LOGGER.debug("Publishing get_shadow request for %s", self.lvr_shadow_name)
-        get_future = self._shadow_client.publish_get_shadow(
-            request=iotshadow.GetShadowRequest(thing_name=self.lvr_shadow_name),
-            qos=QOS,
-        )
-        get_future.result(10)
-        _LOGGER.debug("get_shadow publish complete for %s", self.lvr_shadow_name)
+            # Request the current LVR shadow state
+            _LOGGER.debug("Publishing get_shadow request for %s", self.lvr_shadow_name)
+            get_future = shadow_client.publish_get_shadow(
+                request=iotshadow.GetShadowRequest(thing_name=self.lvr_shadow_name),
+                qos=QOS,
+            )
+            get_future.result(10)
+            _LOGGER.debug("get_shadow publish complete for %s", self.lvr_shadow_name)
 
-        # ---- Hub shadow subscriptions ----
-        hub_get_accepted_future, _ = self._shadow_client.subscribe_to_get_shadow_accepted(
-            request=iotshadow.GetShadowSubscriptionRequest(thing_name=self.hub_shadow_name),
-            qos=QOS,
-            callback=self._on_hub_shadow_response,
-        )
-        hub_get_accepted_future.result(10)
-        _LOGGER.debug("Subscribed to get_shadow_accepted for hub %s", self.hub_shadow_name)
+            # ---- Hub shadow subscriptions ----
+            hub_get_accepted_future, _ = shadow_client.subscribe_to_get_shadow_accepted(
+                request=iotshadow.GetShadowSubscriptionRequest(thing_name=self.hub_shadow_name),
+                qos=QOS,
+                callback=self._from_mqtt_thread(self._on_hub_shadow_response),
+            )
+            hub_get_accepted_future.result(10)
+            _LOGGER.debug("Subscribed to get_shadow_accepted for hub %s", self.hub_shadow_name)
 
-        hub_update_accepted_future, _ = self._shadow_client.subscribe_to_update_shadow_accepted(
-            request=iotshadow.UpdateShadowSubscriptionRequest(thing_name=self.hub_shadow_name),
-            qos=QOS,
-            callback=self._on_hub_shadow_updated,
-        )
-        hub_update_accepted_future.result(10)
-        _LOGGER.debug("Subscribed to update_shadow_accepted for hub %s", self.hub_shadow_name)
+            hub_update_accepted_future, _ = shadow_client.subscribe_to_update_shadow_accepted(
+                request=iotshadow.UpdateShadowSubscriptionRequest(thing_name=self.hub_shadow_name),
+                qos=QOS,
+                callback=self._from_mqtt_thread(self._on_hub_shadow_updated),
+            )
+            hub_update_accepted_future.result(10)
+            _LOGGER.debug("Subscribed to update_shadow_accepted for hub %s", self.hub_shadow_name)
 
-        hub_delta_future, _ = self._shadow_client.subscribe_to_shadow_delta_updated_events(
-            request=iotshadow.ShadowDeltaUpdatedSubscriptionRequest(thing_name=self.hub_shadow_name),
-            qos=QOS,
-            callback=self._on_hub_shadow_delta,
-        )
-        hub_delta_future.result(10)
-        _LOGGER.debug("Subscribed to shadow_delta_updated for hub %s", self.hub_shadow_name)
+            hub_delta_future, _ = shadow_client.subscribe_to_shadow_delta_updated_events(
+                request=iotshadow.ShadowDeltaUpdatedSubscriptionRequest(thing_name=self.hub_shadow_name),
+                qos=QOS,
+                callback=self._from_mqtt_thread(self._on_hub_shadow_delta),
+            )
+            hub_delta_future.result(10)
+            _LOGGER.debug("Subscribed to shadow_delta_updated for hub %s", self.hub_shadow_name)
 
-        # Request the current hub shadow state
-        _LOGGER.debug("Publishing get_shadow request for hub %s", self.hub_shadow_name)
-        hub_get_future = self._shadow_client.publish_get_shadow(
-            request=iotshadow.GetShadowRequest(thing_name=self.hub_shadow_name),
-            qos=QOS,
-        )
-        hub_get_future.result(10)
-        _LOGGER.debug("get_shadow publish complete for hub %s", self.hub_shadow_name)
+            # Request the current hub shadow state
+            _LOGGER.debug("Publishing get_shadow request for hub %s", self.hub_shadow_name)
+            hub_get_future = shadow_client.publish_get_shadow(
+                request=iotshadow.GetShadowRequest(thing_name=self.hub_shadow_name),
+                qos=QOS,
+            )
+            hub_get_future.result(10)
+            _LOGGER.debug("get_shadow publish complete for hub %s", self.hub_shadow_name)
+        except Exception:
+            try:
+                connection.disconnect().result(10)
+            except Exception as err:
+                _LOGGER.debug("Error closing failed MQTT connection: %s", err)
+            raise
 
-    def _teardown_mqtt_sync(self) -> None:
-        """Synchronously disconnect MQTT."""
-        if self._mqtt_connection is not None:
-            disconnect_future = self._mqtt_connection.disconnect()
-            disconnect_future.result(10)
+        return connection, shadow_client, lost
 
-    def _on_connection_interrupted(self, connection, error, **kwargs) -> None:
-        """Fired by the SDK when the MQTT connection drops.
+    def _from_mqtt_thread(self, handler):
+        """Wrap a handler so the SDK's thread runs it on the event loop.
+
+        Coordinator state is only ever touched on the event loop, so entities
+        never read it halfway through an update.
+        """
+        def forward(*args) -> None:
+            try:
+                self.hass.loop.call_soon_threadsafe(handler, *args)
+            except RuntimeError as err:
+                _LOGGER.debug("Event loop closed – dropping MQTT event: %s", err)
+
+        return forward
+
+    @callback
+    def _on_connection_interrupted(self, connection, error) -> None:
+        """Handle a dropped MQTT connection.
 
         AWS IoT WebSocket connections using SigV4 are forcibly closed after
         ~24 hours because the Cognito Identity credentials embedded in the
         original WebSocket URL expire.  The SDK's built-in reconnect loop
         cannot re-auth, so we do a full teardown + re-setup with fresh tokens.
         """
+        if connection is not self._mqtt_connection:
+            _LOGGER.debug("Ignoring interrupt from a connection no longer in use")
+            return
         _LOGGER.debug(
             "MQTT connection interrupted (error=%s) – scheduling full reconnect", error
         )
-        # Null out the handles so async_setup_mqtt will not skip setup
         self._mqtt_connection = None
         self._shadow_client = None
         # Cancel all pending command verifications. Each _async_track_command
         # coroutine checks _pending_commands after its sleep; clearing the dict
-        # makes them exit cleanly instead of retrying over a dead connection
-        # and firing spurious "Command Not Applied" notifications.
+        # makes them exit cleanly instead of retrying over a dead connection.
         self._pending_commands.clear()
-        if self._shutting_down:
-            _LOGGER.debug("MQTT interrupted during teardown – suppressing reconnect")
-            return
         if self._reconnecting:
-            _LOGGER.debug("MQTT reconnect already in progress – ignoring duplicate interrupt")
             return
         self._reconnecting = True
-        coro = self._async_reconnect_mqtt()
-        try:
-            asyncio.run_coroutine_threadsafe(coro, self.hass.loop)
-        except RuntimeError as err:
-            _LOGGER.warning("Could not schedule MQTT reconnect: %s", err)
-            self._reconnecting = False
-            coro.close()
+        self.hass.async_create_background_task(
+            self._async_reconnect_mqtt(connection), "milieulabs_mqtt_reconnect"
+        )
 
     def _on_connection_resumed(self, connection, return_code, session_present, **kwargs) -> None:
         """Fired if the SDK's own reconnect somehow succeeds (unexpected for SigV4)."""
@@ -584,17 +590,16 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             return_code, session_present,
         )
 
-    async def _async_reconnect_mqtt(self) -> None:
+    async def _async_reconnect_mqtt(self, old_connection) -> None:
         """Re-establish MQTT with freshly refreshed credentials.
 
         Retries with exponential backoff (5 s → 15 s → 30 s → 60 s → 120 s)
         before giving up and triggering a full integration reload.
         Token expiry triggers re-auth immediately without retrying.
         """
-        import asyncio as _asyncio
-
         delays = [5, 15, 30, 60, 120]
         try:
+            await self._async_disconnect(old_connection)
             for attempt, delay in enumerate(delays, start=1):
                 if self._shutting_down:
                     _LOGGER.debug("Reconnect aborted – integration is shutting down")
@@ -603,12 +608,14 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                     "MQTT reconnect attempt %d/%d – waiting %d s...",
                     attempt, len(delays), delay,
                 )
-                await _asyncio.sleep(delay)
+                await asyncio.sleep(delay)
                 if self._shutting_down:
                     _LOGGER.debug("Reconnect aborted – integration is shutting down")
                     return
                 try:
                     await self.async_setup_mqtt()
+                    if self._shutting_down:
+                        return
                     _LOGGER.info("MQTT reconnected successfully (attempt %d)", attempt)
                     return
                 except _TokenExpiredError:
@@ -625,12 +632,12 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                     )
 
             _LOGGER.error("MQTT reconnect failed after %d attempts – scheduling full integration reload", len(delays))
-            if self.config_entry is not None:
+            if not self._shutting_down:
                 self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
         finally:
             self._reconnecting = False
 
-    # Shadow callbacks (called from MQTT thread)
+    # Shadow callbacks (forwarded to the event loop by _from_mqtt_thread)
 
     def _on_shadow_response(self, response) -> None:
         """Handle GetShadow accepted response – contains the full reported state."""
@@ -869,16 +876,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 self.hub_shadow_data.get("pressure"),
                 self.hub_shadow_data.get("co2"),
             )
-            coro = self._async_notify_hub_sensors()
-            try:
-                asyncio.run_coroutine_threadsafe(coro, self.hass.loop)
-            except RuntimeError as err:
-                _LOGGER.warning("Could not schedule _async_notify_hub_sensors: %s", err)
-                coro.close()
-
-    async def _async_notify_hub_sensors(self) -> None:
-        """Notify all listeners that hub shadow data has changed."""
-        self.async_update_listeners()
+            self.async_update_listeners()
 
     def _process_zone_state(self, reported: dict, is_reported: bool = False) -> None:
         """Parse zone temperatures from shadow state and schedule HA updates.
@@ -891,7 +889,15 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 fields here be used to confirm a pending command was applied.
         """
         if isinstance(reported, dict):
-            self.lvr_reported = {**self.lvr_reported, **reported}
+            # Partial updates may carry only some keys of a nested block, so
+            # merge blocks rather than replacing them (live.on would be lost).
+            merged = dict(self.lvr_reported)
+            for key, value in reported.items():
+                current = merged.get(key)
+                if isinstance(value, dict) and isinstance(current, dict):
+                    value = {**current, **value}
+                merged[key] = value
+            self.lvr_reported = merged
         _LOGGER.debug(
             "Processing zone state for %s – top-level keys: %s",
             self.lvr_shadow_name,
@@ -911,10 +917,8 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         capabilities_dict = reported.get("capabilities", {})
 
         # Merge incoming capabilities
-        user_updated = False
         if isinstance(capabilities_dict, dict) and capabilities_dict:
             self.capabilities_data = {**self.capabilities_data, **capabilities_dict}
-            user_updated = True
             _LOGGER.debug(
                 "Merged capabilities for %s: %s",
                 self.lvr_shadow_name, list(capabilities_dict.keys()),
@@ -925,7 +929,6 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             if is_reported:
                 self._confirm_from_reported("user", user_dict)
             self.user_data = {**self.user_data, **user_dict}
-            user_updated = True
             _LOGGER.debug(
                 "Merged Zone.user settings for %s: %s",
                 self.lvr_shadow_name, list(user_dict.keys()),
@@ -956,7 +959,6 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 return round(raw_temp / 10.0, 1)
             return None  # invalid sentinel (e.g. 7405)
 
-        updated = False
         new_zone_ids = []
 
         if zones_dict:
@@ -1002,7 +1004,6 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                     "zone_state": zone_state,
                     "raw": merged_raw,
                 }
-                updated = True
 
                 if zone_id not in self._known_zone_ids:
                     self._known_zone_ids.add(zone_id)
@@ -1024,51 +1025,25 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 temperature = _resolve_temp(sensor_id)
                 if temperature is not None:
                     existing["temperature"] = temperature
-                    updated = True
                     _LOGGER.debug(
                         "Patched temperature for zone %s ('%s'): %.1f°C",
                         zone_id, existing.get("name", zone_id), temperature,
                     )
-
-        else:
-            # Update contains neither Zone.zones nor ZoneStatus.sensors.
-            # This is normal for shadow updates that carry only other keys
-            # (e.g. live state, temperatureControlStatus, or user setpoints).
-            # live.on is the authoritative physical on/off indicator and must
-            # trigger a listener update so the climate entity can reflect the
-            # actual device state even when user.userMode is stale.
-            live_dict = reported.get("live", {})
-            live_updated = isinstance(live_dict, dict) and bool(live_dict)
-            if not user_updated and not live_updated:
-                _LOGGER.debug(
-                    "Shadow update for %s has no zone/sensor/user/live data – ignoring. "
-                    "Top-level keys: %s",
-                    self.lvr_shadow_name,
-                    list(reported.keys()),
-                )
-                return
-            _LOGGER.debug(
-                "Shadow update for %s has only user/capabilities/live data – notifying listeners.",
-                self.lvr_shadow_name,
-            )
 
         _LOGGER.debug(
             "Zone state processing complete: %d known zone(s), %d new, for %s",
             len(self.zone_data), len(new_zone_ids), self.lvr_shadow_name,
         )
 
-        if updated or user_updated:
-            coro = self._async_notify_zones(new_zone_ids)
-            try:
-                asyncio.run_coroutine_threadsafe(coro, self.hass.loop)
-            except RuntimeError as err:
-                _LOGGER.warning("Could not schedule _async_notify_zones: %s", err)
-                coro.close()
+        # Always notify: live, online, temperatureControlStatus and
+        # controlTemperature_dC all feed entities and can arrive on their own.
+        self._notify_zones(new_zone_ids)
 
-    async def _async_notify_zones(self, new_zone_ids: list) -> None:
+    @callback
+    def _notify_zones(self, new_zone_ids: list) -> None:
         """Create climate entities for newly discovered zones and refresh existing ones."""
         _LOGGER.debug(
-            "_async_notify_zones called: %d new zone(s), climate callback present=%s",
+            "_notify_zones called: %d new zone(s), climate callback present=%s",
             len(new_zone_ids),
             self._async_add_zone_climate_entities is not None,
         )
@@ -1341,17 +1316,41 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
 
     @property
     def system_user_mode(self) -> str:
-        """Return the current system-wide userMode.
+        """Return the system-wide userMode the unit is actually running in.
 
-        Prefers Zone.user.userMode (the authoritative user-facing value),
-        falling back to the first head's userMode.
+        Prefers user.userMode, falling back to the first head's userMode. Both
+        only hold the last cloud-commanded mode and are not updated by the
+        physical remote or a local timer, so when they say off but live.on says
+        the unit is running, infer the mode from temperatureControlStatus.
         """
-        if isinstance(self.user_data, dict) and "userMode" in self.user_data:
-            return self.user_data["userMode"]
-        for head in self.heads_data.values():
-            if isinstance(head, dict) and "userMode" in head:
-                return head["userMode"]
-        return ""
+        mode = self.user_data.get("userMode")
+        if mode is None:
+            mode = next(
+                (
+                    head["userMode"]
+                    for head in self.heads_data.values()
+                    if isinstance(head, dict) and "userMode" in head
+                ),
+                "",
+            )
+        if mode != "USER_OFF":
+            return mode
+        # live.on lags an OFF we just sent; without this grace period the
+        # entity would bounce back on until the unit reports that it stopped.
+        if (
+            self._off_commanded_at is not None
+            and time.monotonic() - self._off_commanded_at < COMMAND_VERIFY_TIMEOUT
+        ):
+            return mode
+        live = self.lvr_reported.get("live")
+        if isinstance(live, dict) and live.get("on"):
+            status = self.lvr_reported.get("temperatureControlStatus")
+            return _STATUS_TO_USER_MODE.get(status, mode)
+        return mode
+
+    def _record_commanded_mode(self, user_mode: str) -> None:
+        """Start the OFF grace period, or end it when another mode is sent."""
+        self._off_commanded_at = time.monotonic() if user_mode == "USER_OFF" else None
 
     async def async_publish_head_mode(self, user_mode: str) -> None:
         """Publish a userMode change to all heads in the AWS IoT shadow."""
@@ -1398,6 +1397,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             if isinstance(head, dict):
                 head["userMode"] = user_mode
         self.user_data["userMode"] = user_mode
+        self._record_commanded_mode(user_mode)
         self.async_update_listeners()
         _LOGGER.info("Head mode published: userMode=%s", user_mode)
 
@@ -1458,6 +1458,8 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
 
         # Optimistically update local user_data so UI reflects the change
         self.user_data.update(fields)
+        if "userMode" in fields:
+            self._record_commanded_mode(fields["userMode"])
         self.async_update_listeners()
         _LOGGER.info("User settings published: %s", fields)
 

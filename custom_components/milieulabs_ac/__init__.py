@@ -3,11 +3,11 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.const import Platform
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
-from .coordinator import MilieulabsacCoordinator
+from .coordinator import MilieulabsacCoordinator, _TokenExpiredError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,17 +40,19 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         _LOGGER.error("Missing required configuration data")
         return False
 
+    coordinator = MilieulabsacCoordinator(
+        hass,
+        hub_shadow_name=hub_shadow_name,
+        lvr_shadow_name=lvr_shadow_name,
+        id_token=id_token,
+        refresh_token=refresh_token,
+        hub_name=hub_name,
+    )
+    coordinator.config_entry = config_entry
+
     try:
-        # Set up the coordinator
-        coordinator = MilieulabsacCoordinator(
-            hass,
-            hub_shadow_name=hub_shadow_name,
-            lvr_shadow_name=lvr_shadow_name,
-            id_token=id_token,
-            refresh_token=refresh_token,
-            hub_name=hub_name,
-        )
-        coordinator.config_entry = config_entry
+        # Connect before the platforms so a failure here makes HA retry setup
+        await coordinator.async_setup_mqtt()
 
         # Fetch initial data
         await coordinator.async_config_entry_first_refresh()
@@ -81,7 +83,10 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
 
         return True
 
+    except _TokenExpiredError as err:
+        raise ConfigEntryAuthFailed("Milieu Labs login has expired") from err
     except Exception as err:
+        await coordinator.async_teardown_mqtt()
         _LOGGER.error(
             "Error setting up Milieu Labs AC: %s", 
             err, 
@@ -94,19 +99,14 @@ async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> 
     """Unload a config entry."""
     _LOGGER.debug("Unloading Milieu Labs AC entry: %s", config_entry.entry_id)
 
-    # Gracefully disconnect MQTT before platform teardown
-    entry_data = hass.data.get(DOMAIN, {}).get(config_entry.entry_id, {})
-    coordinator = entry_data.get("coordinator")
-    if coordinator is not None:
-        await coordinator.async_teardown_mqtt()
-
     unload_ok = await hass.config_entries.async_unload_platforms(
         config_entry, 
         PLATFORMS
     )
     
     if unload_ok:
-        hass.data[DOMAIN].pop(config_entry.entry_id, None)
+        entry_data = hass.data[DOMAIN].pop(config_entry.entry_id)
+        await entry_data["coordinator"].async_teardown_mqtt()
         _LOGGER.info("Successfully unloaded Milieu Labs AC integration")
 
     return unload_ok
