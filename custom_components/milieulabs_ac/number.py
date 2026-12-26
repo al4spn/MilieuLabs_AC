@@ -137,8 +137,8 @@ class MilieuACZoneSetpoint(CoordinatorEntity, NumberEntity):
             "User set %s for zone %s to %.1f°C",
             self._key, self._zone_id, value,
         )
-        await self.coordinator.async_publish_zone_setpoint(
-            self._zone_id, self._key, value
+        await self.coordinator.async_publish_zone(
+            self._zone_id, {self._key: round(value * 10)}
         )
 
     @callback

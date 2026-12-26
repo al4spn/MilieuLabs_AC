@@ -5,23 +5,27 @@ import uuid as _uuid
 from homeassistant.components.climate import (
     ClimateEntity,
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
 )
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import callback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-# Per-zone setpoint keys
-ZONE_COOL_KEY       = "userSetCoolSetPoint_dC"      # USER_COOLING
-ZONE_HEAT_KEY       = "userSetHeatSetPoint_dC"      # USER_HEATING
-ZONE_DRY_KEY        = "userDrySetPoint_dC"          # USER_DRY
-ZONE_RANGE_COOL_KEY = "autoRangeStartSetPoint_dC"   # range mode (HEAT_COOL, AUTO)
-ZONE_RANGE_HEAT_KEY = "autoRangeEndSetPoint_dC"
+ATTR_LAST_MODE = "last_active_mode"
+
+# Setpoint fields, in deci-°C. Zones and the system-wide user block share them.
+COOL_KEY       = "userSetCoolSetPoint_dC"      # USER_COOLING
+HEAT_KEY       = "userSetHeatSetPoint_dC"      # USER_HEATING
+DRY_KEY        = "userDrySetPoint_dC"          # USER_DRY
+RANGE_COOL_KEY = "autoRangeStartSetPoint_dC"   # range mode (HEAT_COOL, AUTO)
+RANGE_HEAT_KEY = "autoRangeEndSetPoint_dC"
 
 # Shadow state values written to desired.Zone.zones.<id>.state
 _SHADOW_STATE_ON = "ON"
@@ -53,12 +57,17 @@ _FAN_MODE_TO_HA = {
 _HA_TO_FAN_MODE = {v: k for k, v in _FAN_MODE_TO_HA.items()}
 _ALL_FAN_MODES = list(_FAN_MODE_TO_HA.values())
 
-# Shadow field used for the user's chosen cool/heat/dry setpoints
-USER_COOL_KEY       = "userSetCoolSetPoint_dC"
-USER_HEAT_KEY       = "userSetHeatSetPoint_dC"
-USER_DRY_KEY        = "userDrySetPoint_dC"
-USER_RANGE_COOL_KEY = "autoRangeStartSetPoint_dC"  # range mode (HEAT_COOL, AUTO)
-USER_RANGE_HEAT_KEY = "autoRangeEndSetPoint_dC"
+
+def _setpoint_fields(user_mode: str, kwargs: dict) -> dict:
+    """Map climate.set_temperature arguments to shadow setpoint fields."""
+    single_key = {"USER_HEATING": HEAT_KEY, "USER_DRY": DRY_KEY}.get(user_mode, COOL_KEY)
+    values = {single_key: kwargs.get("temperature")}
+    if values[single_key] is None:
+        values = {
+            RANGE_COOL_KEY: kwargs.get("target_temp_low"),
+            RANGE_HEAT_KEY: kwargs.get("target_temp_high"),
+        }
+    return {key: round(float(val) * 10) for key, val in values.items() if val is not None}
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
@@ -79,6 +88,19 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> None:
     ]
 
     async_add_entities(entities, True)
+
+
+def _lvr_device_info(coordinator) -> DeviceInfo:
+    """Device shared by the system and zone climate entities."""
+    info: dict = {
+        "identifiers": {(DOMAIN, coordinator.lvr_shadow_name)},
+        "name": f"{coordinator.hub_name} AC",
+        "manufacturer": "Milieu Labs",
+        "model": "LVR",
+    }
+    if hub_device_id := coordinator.hub_device_id:
+        info["via_device_id"] = hub_device_id
+    return DeviceInfo(**info)
 
 
 class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
@@ -114,16 +136,7 @@ class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        info = DeviceInfo(
-            identifiers={(DOMAIN, self.coordinator.lvr_shadow_name)},
-            name=f"{self.coordinator.hub_name} AC",
-            manufacturer="Milieu Labs",
-            model="LVR",
-        )
-        hub_device_id = self.coordinator.hub_device_id
-        if hub_device_id:
-            info["via_device_id"] = hub_device_id
-        return info
+        return _lvr_device_info(self.coordinator)
 
     @property
     def _zone(self) -> dict:
@@ -184,11 +197,11 @@ class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
         """Single setpoint used when system is in HEAT, COOL, or DRY mode."""
         mode = self._system_mode
         if mode == "USER_HEATING":
-            val = self._raw.get(ZONE_HEAT_KEY)
+            val = self._raw.get(HEAT_KEY)
         elif mode == "USER_COOLING":
-            val = self._raw.get(ZONE_COOL_KEY)
+            val = self._raw.get(COOL_KEY)
         elif mode == "USER_DRY":
-            val = self._raw.get(ZONE_DRY_KEY)  # userDrySetPoint_dC
+            val = self._raw.get(DRY_KEY)  # userDrySetPoint_dC
         else:
             return None  # range mode – HA uses low/high instead
         return round(val / 10.0, 1) if val is not None else None
@@ -198,7 +211,7 @@ class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
         """Cool setpoint for range (HEAT_COOL / AUTO) modes – uses autoRangeStartSetPoint_dC."""
         if self._system_mode in ("USER_HEATING", "USER_COOLING", "USER_DRY", "USER_FAN_ONLY", ""):
             return None
-        val = self._raw.get(ZONE_RANGE_COOL_KEY)
+        val = self._raw.get(RANGE_COOL_KEY)
         return round(val / 10.0, 1) if val is not None else None
 
     @property
@@ -206,7 +219,7 @@ class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
         """Heat setpoint for range (HEAT_COOL / AUTO) modes – uses autoRangeEndSetPoint_dC."""
         if self._system_mode in ("USER_HEATING", "USER_COOLING", "USER_DRY", "USER_FAN_ONLY", ""):
             return None
-        val = self._raw.get(ZONE_RANGE_HEAT_KEY)
+        val = self._raw.get(RANGE_HEAT_KEY)
         return round(val / 10.0, 1) if val is not None else None
 
     @property
@@ -224,33 +237,14 @@ class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
     # ------------------------------------------------------------------
 
     async def async_set_temperature(self, **kwargs) -> None:
-        """Handle a setpoint change from the UI."""
+        """Handle a setpoint change, optionally with a mode change."""
+        if (hvac_mode := kwargs.get("hvac_mode")) is not None:
+            await self.async_set_hvac_mode(hvac_mode)
+        fields = _setpoint_fields(self._system_mode, kwargs)
+        if not fields:
+            return
         try:
-            # Single-target modes (HEAT / COOL / DRY)
-            temp = kwargs.get("temperature")
-            if temp is not None:
-                mode = self._system_mode
-                if mode == "USER_HEATING":
-                    key = ZONE_HEAT_KEY
-                elif mode == "USER_DRY":
-                    key = ZONE_DRY_KEY  # userDrySetPoint_dC
-                else:
-                    key = ZONE_COOL_KEY
-                await self.coordinator.async_publish_zone_setpoint(
-                    self._zone_id, key, float(temp)
-                )
-                return
-            # Range mode (HEAT_COOL / AUTO) – writes autoRange keys
-            low = kwargs.get("target_temp_low")
-            high = kwargs.get("target_temp_high")
-            if low is not None:
-                await self.coordinator.async_publish_zone_setpoint(
-                    self._zone_id, ZONE_RANGE_COOL_KEY, float(low)
-                )
-            if high is not None:
-                await self.coordinator.async_publish_zone_setpoint(
-                    self._zone_id, ZONE_RANGE_HEAT_KEY, float(high)
-                )
+            await self.coordinator.async_publish_zone(self._zone_id, fields)
         except Exception:
             self.async_write_ha_state()
             raise
@@ -263,26 +257,19 @@ class MilieuACZoneClimate(CoordinatorEntity, ClimateEntity):
             self._zone_id, hvac_mode, shadow_state,
         )
         try:
-            await self.coordinator.async_publish_zone_desired(
+            await self.coordinator.async_publish_zone(
                 self._zone_id, {"state": shadow_state}
             )
         except Exception:
             self.async_write_ha_state()
             raise
 
-    async def async_toggle(self) -> None:
-        """Toggle the zone between OFF and ON (AUTO)."""
-        if self.hvac_mode == HVACMode.OFF:
-            await self.async_set_hvac_mode(HVACMode.AUTO)
-        else:
-            await self.async_set_hvac_mode(HVACMode.OFF)
-
     @callback
     def _handle_coordinator_update(self) -> None:
         self.async_write_ha_state()
 
 
-class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
+class MilieuACMainClimate(CoordinatorEntity, ClimateEntity, RestoreEntity):
     """System-level climate entity driven by Zone.user settings.
 
     Represents the whole-system AC config ("My AC").  Exposes:
@@ -309,8 +296,21 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
                 f"{DOMAIN}_{coordinator.lvr_shadow_name}_main_climate",
             )
         )
-        # Remembers the last non-OFF mode so toggle can restore it
+        # The last non-OFF mode, however it was set, so turn_on can restore it
         self._last_hvac_mode: HVACMode = HVACMode.HEAT_COOL
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last active mode after a restart."""
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        last_mode = last_state.attributes.get(ATTR_LAST_MODE) if last_state else None
+        if last_mode in _ALL_HVAC_MODES:
+            self._last_hvac_mode = HVACMode(last_mode)
+        self._remember_mode()
+
+    def _remember_mode(self) -> None:
+        if self.hvac_mode != HVACMode.OFF:
+            self._last_hvac_mode = self.hvac_mode
 
     # ------------------------------------------------------------------
     # Helpers
@@ -318,16 +318,7 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        info = DeviceInfo(
-            identifiers={(DOMAIN, self.coordinator.lvr_shadow_name)},
-            name=f"{self.coordinator.hub_name} AC",
-            manufacturer="Milieu Labs",
-            model="LVR",
-        )
-        hub_device_id = self.coordinator.hub_device_id
-        if hub_device_id:
-            info["via_device_id"] = hub_device_id
-        return info
+        return _lvr_device_info(self.coordinator)
 
     @property
     def _user(self) -> dict:
@@ -388,15 +379,34 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
         return _USER_MODE_TO_HVAC.get(self._user_mode, HVACMode.OFF)
 
     @property
+    def hvac_action(self) -> HVACAction | None:
+        """What the unit is doing now, as opposed to the mode it is set to."""
+        if self.hvac_mode == HVACMode.OFF:
+            return HVACAction.OFF
+        live = self.coordinator.lvr_reported.get("live")
+        if not isinstance(live, dict) or "on" not in live:
+            return None
+        if not live["on"]:
+            return HVACAction.IDLE
+        if self.hvac_mode == HVACMode.FAN_ONLY:
+            return HVACAction.FAN
+        if self.hvac_mode == HVACMode.DRY:
+            return HVACAction.DRYING
+        return {
+            "ACTIVELY_COOLING": HVACAction.COOLING,
+            "ACTIVELY_HEATING": HVACAction.HEATING,
+        }.get(self.coordinator.lvr_reported.get("temperatureControlStatus"), HVACAction.IDLE)
+
+    @property
     def native_target_temperature(self) -> float | None:
         """Single setpoint for HEAT, COOL, or DRY modes."""
         mode = self._user_mode
         if mode == "USER_HEATING":
-            val = self._user.get(USER_HEAT_KEY)
+            val = self._user.get(HEAT_KEY)
         elif mode == "USER_COOLING":
-            val = self._user.get(USER_COOL_KEY)
+            val = self._user.get(COOL_KEY)
         elif mode == "USER_DRY":
-            val = self._user.get(USER_DRY_KEY)
+            val = self._user.get(DRY_KEY)
         else:
             return None  # range mode or no-temp mode
         return round(val / 10.0, 1) if val is not None else None
@@ -406,7 +416,7 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
         """Cool setpoint for range (HEAT_COOL / AUTO) modes – autoRangeStartSetPoint_dC."""
         if self._user_mode in ("USER_HEATING", "USER_COOLING", "USER_DRY", "USER_FAN_ONLY", ""):
             return None
-        val = self._user.get(USER_RANGE_COOL_KEY)
+        val = self._user.get(RANGE_COOL_KEY)
         return round(val / 10.0, 1) if val is not None else None
 
     @property
@@ -414,7 +424,7 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
         """Heat setpoint for range (HEAT_COOL / AUTO) modes – autoRangeEndSetPoint_dC."""
         if self._user_mode in ("USER_HEATING", "USER_COOLING", "USER_DRY", "USER_FAN_ONLY", ""):
             return None
-        val = self._user.get(USER_RANGE_HEAT_KEY)
+        val = self._user.get(RANGE_HEAT_KEY)
         return round(val / 10.0, 1) if val is not None else None
 
     @property
@@ -439,6 +449,7 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
     def extra_state_attributes(self) -> dict:
         u = self._user
         return {
+            ATTR_LAST_MODE:               self._last_hvac_mode,
             "user_mode":                  u.get("userMode", ""),
             "fan_mode_raw":               u.get("userFanSpeed") or u.get("fanMode", ""),
             "vane_position":              u.get("userVanePosition", ""),
@@ -485,25 +496,16 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
                     current_shadow_fan, user_mode, new_shadow_fan,
                 )
 
-        # Publish to heads (propagates to zones) and user together
         try:
-            await self.coordinator.async_publish_head_mode(user_mode)
             await self.coordinator.async_publish_user_settings(user_fields)
         except Exception:
             self.async_write_ha_state()
             raise
 
-        # Remember last non-OFF mode for toggle
-        if hvac_mode != HVACMode.OFF:
-            self._last_hvac_mode = hvac_mode
-
-    async def async_toggle(self) -> None:
-        """Toggle between OFF and the last active HVAC mode."""
+    async def async_turn_on(self) -> None:
+        """Turn on in the last active mode; toggle uses this too."""
         if self.hvac_mode == HVACMode.OFF:
             await self.async_set_hvac_mode(self._last_hvac_mode)
-        else:
-            self._last_hvac_mode = self.hvac_mode
-            await self.async_set_hvac_mode(HVACMode.OFF)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Publish userFanSpeed to Zone.user."""
@@ -520,33 +522,19 @@ class MilieuACMainClimate(CoordinatorEntity, ClimateEntity):
             raise
 
     async def async_set_temperature(self, **kwargs) -> None:
-        """Publish cool/heat/dry setpoints to the user shadow."""
-        fields: dict = {}
-        # Single-target modes
-        temp = kwargs.get("temperature")
-        if temp is not None:
-            mode = self._user_mode
-            if mode == "USER_HEATING":
-                fields[USER_HEAT_KEY] = round(float(temp) * 10)
-            elif mode == "USER_DRY":
-                fields[USER_DRY_KEY] = round(float(temp) * 10)
-            else:  # USER_COOLING and fallback
-                fields[USER_COOL_KEY] = round(float(temp) * 10)
-        else:
-            # Range mode (HEAT_COOL / AUTO) – writes autoRange keys
-            low = kwargs.get("target_temp_low")
-            high = kwargs.get("target_temp_high")
-            if low is not None:
-                fields[USER_RANGE_COOL_KEY] = round(float(low) * 10)
-            if high is not None:
-                fields[USER_RANGE_HEAT_KEY] = round(float(high) * 10)
-        if fields:
-            try:
-                await self.coordinator.async_publish_user_settings(fields)
-            except Exception:
-                self.async_write_ha_state()
-                raise
+        """Publish setpoints, optionally with a mode change."""
+        if (hvac_mode := kwargs.get("hvac_mode")) is not None:
+            await self.async_set_hvac_mode(hvac_mode)
+        fields = _setpoint_fields(self._user_mode, kwargs)
+        if not fields:
+            return
+        try:
+            await self.coordinator.async_publish_user_settings(fields)
+        except Exception:
+            self.async_write_ha_state()
+            raise
 
     @callback
     def _handle_coordinator_update(self) -> None:
+        self._remember_mode()
         self.async_write_ha_state()
