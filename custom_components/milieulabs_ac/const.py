@@ -27,8 +27,9 @@ SCAN_INTERVAL = timedelta(minutes=5)
 # entity does not bounce back on.
 OFF_GRACE_S = 60
 
-# The unit has been seen reporting a command up to 4 seconds after it was sent.
-STALE_REPORT_S = 10
+# How long to wait for the unit to confirm a change. It has been seen to take
+# just over 5 seconds.
+CONFIRM_TIMEOUT_S = 7
 
 # AWS IoT MQTT settings
 # SECURITY: These endpoint and pool identifiers should not be committed to public repositories.

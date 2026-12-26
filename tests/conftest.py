@@ -117,7 +117,12 @@ class FakeAws:
         _run_in_thread(lambda: self.callbacks[(topic, LVR)](response))
 
     def update(self, reported) -> None:
+        """The unit reports its state."""
         self._deliver("subscribe_to_update_shadow_accepted", reported, None)
+
+    def request(self, desired) -> None:
+        """Something asks for a change: the remote, the app, or our own echo."""
+        self._deliver("subscribe_to_update_shadow_accepted", None, desired)
 
     def full_state(self, reported, desired=None) -> None:
         self._deliver("subscribe_to_get_shadow_accepted", reported, desired)

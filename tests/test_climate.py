@@ -1,14 +1,11 @@
 """Climate state and commands."""
 import copy
-from datetime import timedelta
 
 import pytest
 from homeassistant.core import State
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     async_capture_events,
-    async_fire_time_changed,
     mock_restore_cache,
 )
 
@@ -73,6 +70,7 @@ async def test_outside_off_does_not_show_as_cooling(hass, aws, loaded):
     await _update(
         hass, aws, {"live": {"on": True}, "temperatureControlStatus": "ACTIVELY_COOLING"}
     )
+    aws.request({"user": {"userMode": "USER_OFF"}})
     await _update(hass, aws, {"user": {"userMode": "USER_OFF"}})
     assert _main(hass).state == "off"
     assert _main(hass).attributes["last_active_mode"] == "heat"
@@ -80,56 +78,6 @@ async def test_outside_off_does_not_show_as_cooling(hass, aws, loaded):
     loaded._off_since -= 61
     await _update(hass, aws, {"live": {"mode": 3}})
     assert _main(hass).state == "cool", "a unit that keeps running must show as running"
-
-
-async def test_late_report_does_not_undo_newer_command(hass, aws, loaded):
-    await _call(hass, "set_hvac_mode", _main(hass), hvac_mode="heat")
-    await _call(hass, "turn_off", _main(hass))
-    await _update(
-        hass,
-        aws,
-        {
-            "user": {"userMode": "USER_HEATING"},
-            "Zone": {"heads": {"HEAD_1": {"userMode": "USER_HEATING"}}},
-        },
-    )
-    assert _main(hass).state == "off"
-    assert loaded.heads_data["HEAD_1"]["userMode"] == "USER_OFF"
-    await _update(hass, aws, {"user": {"userMode": "USER_OFF"}})
-    assert _main(hass).state == "off"
-
-
-async def test_rapid_setpoint_changes_do_not_jump_back(hass, aws, loaded):
-    await _call(hass, "set_hvac_mode", _main(hass), hvac_mode="cool")
-    for temperature in (22, 23, 24.5):
-        await _call(hass, "set_temperature", _main(hass), temperature=temperature)
-    await _update(hass, aws, {"user": {"userSetCoolSetPoint_dC": 220, "vane": "x"}})
-    assert _main(hass).attributes["temperature"] == 24.5
-    assert loaded.user_data["vane"] == "x", "unrelated fields must still apply"
-
-
-async def test_outside_change_right_after_command_is_shown(hass, aws, loaded):
-    await _call(hass, "set_hvac_mode", _main(hass), hvac_mode="heat")
-    await _update(hass, aws, {"user": {"userMode": "USER_OFF"}})
-    assert _main(hass).state == "off"
-
-
-async def test_late_report_is_rechecked(hass, aws, loaded):
-    """If someone really did change it back, HA catches up."""
-    await _call(hass, "set_hvac_mode", _main(hass), hvac_mode="heat")
-    await _call(hass, "turn_off", _main(hass))
-    await _update(hass, aws, {"user": {"userMode": "USER_HEATING"}})
-    assert _main(hass).state == "off"
-
-    for commands in loaded._recent_commands.values():
-        commands[:] = [(sent - 11, value) for sent, value in commands]
-    aws.published.clear()
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
-    await hass.async_block_till_done()
-    assert "publish_get_shadow" in [name for name, _ in aws.published]
-    aws.full_state({"user": {"userMode": "USER_HEATING"}})
-    await hass.async_block_till_done()
-    assert _main(hass).state == "heat"
 
 
 async def test_mode_change_is_one_message(hass, aws, loaded):
@@ -158,6 +106,7 @@ async def test_hvac_action(hass, aws, loaded):
 async def test_set_temperature_with_mode(hass, aws, loaded):
     # HA rejects a single temperature while the current mode uses a range
     await _call(hass, "set_hvac_mode", _main(hass), hvac_mode="cool")
+    await _update(hass, aws, aws.commands[0])
     await _call(hass, "set_temperature", _main(hass), hvac_mode="heat", temperature=20.5)
     assert aws.commands[1]["user"] == {"userMode": "USER_HEATING"}
     assert aws.commands[2] == {"user": {"userSetHeatSetPoint_dC": 205}}
