@@ -23,7 +23,7 @@ HUB_SENSOR_BLOCKS = ("BME280", "iAQ")
 # Update intervals
 SCAN_INTERVAL = timedelta(minutes=5)
 
-# live.on lags an OFF command by a few seconds. Ignore it for this long so the
+# live.on lags an OFF by several seconds. Ignore it for this long so the
 # entity does not bounce back on.
 OFF_GRACE_S = 60
 
