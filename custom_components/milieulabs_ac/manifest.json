@@ -7,8 +7,8 @@
     "documentation": "https://github.com/al4spn/MilieuLabs_AC",
     "iot_class": "cloud_push",
     "issue_tracker": "https://github.com/al4spn/MilieuLabs_AC/issues",
-    "requirements": ["awsiotsdk>=1.21.0", "awscrt>=0.19.0"],
-    "version": "1.0.25",
+    "requirements": ["awsiotsdk>=1.21.0", "awscrt>=0.19.0", "boto3>=1.34.0", "pycognito>=2024.5.1"],
+    "version": "1.1.0",
     "integration_type" : "hub",
     "loggers": ["custom_components.milieulabs_ac"]
 }

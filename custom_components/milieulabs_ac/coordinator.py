@@ -5,7 +5,6 @@ import threading
 import time
 import boto3
 import uuid as _uuid
-from datetime import datetime, timedelta
 from botocore.exceptions import ClientError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
@@ -15,13 +14,13 @@ class _TokenExpiredError(Exception):
 
 
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from .const import (
     DOMAIN,
     HUB_STALE_AFTER_S,
     HUB_SENSOR_BLOCKS,
     SCAN_INTERVAL,
-    COMMAND_VERIFY_TIMEOUT,
-    COMMAND_MAX_ATTEMPTS,
+    OFF_GRACE_S,
     ClientId,
     MQTT_ENDPOINT, AWS_REGION, COGNITO_IDENTITY_POOL_ID, COGNITO_IDP,
 )
@@ -32,6 +31,17 @@ _STATUS_TO_USER_MODE = {
     "ACTIVELY_COOLING": "USER_COOLING",
     "ACTIVELY_HEATING": "USER_HEATING",
 }
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Return base with override applied, merging nested dicts key by key."""
+    merged = dict(base)
+    for key, value in override.items():
+        current = merged.get(key)
+        if isinstance(value, dict) and isinstance(current, dict):
+            value = _deep_merge(current, value)
+        merged[key] = value
+    return merged
 
 
 class MilieulabsacCoordinator(DataUpdateCoordinator):
@@ -96,11 +106,6 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         self._token_lock = threading.Lock()
         # Monotonic time of the last OFF we published (see system_user_mode).
         self._off_commanded_at: float | None = None
-        # Commands awaiting device confirmation, keyed by "scope:id:field"
-        # (e.g. "zone:ZONE_1:userSetCoolSetPoint_dC", "user:userMode").
-        # See _async_track_command for the verify/retry/revert lifecycle.
-        self._pending_commands: dict = {}
-        self._command_seq = 0
 
         _LOGGER.debug("Milieulabs Coordinator initialized")
 
@@ -121,14 +126,14 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         return {}
 
     def _get_shadow_sync(self) -> None:
-        """Publish a get_shadow request; response arrives in _on_shadow_response."""
+        """Request both shadows; responses arrive in the get-accepted callbacks."""
         from awscrt import mqtt
         from awsiot import iotshadow
-        future = self._shadow_client.publish_get_shadow(
-            request=iotshadow.GetShadowRequest(thing_name=self.lvr_shadow_name),
-            qos=mqtt.QoS.AT_LEAST_ONCE,
-        )
-        future.result(10)
+        for thing_name in (self.lvr_shadow_name, self.hub_shadow_name):
+            self._shadow_client.publish_get_shadow(
+                request=iotshadow.GetShadowRequest(thing_name=thing_name),
+                qos=mqtt.QoS.AT_LEAST_ONCE,
+            ).result(10)
 
     @property
     def hub_fresh(self) -> bool:
@@ -572,10 +577,6 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         )
         self._mqtt_connection = None
         self._shadow_client = None
-        # Cancel all pending command verifications. Each _async_track_command
-        # coroutine checks _pending_commands after its sleep; clearing the dict
-        # makes them exit cleanly instead of retrying over a dead connection.
-        self._pending_commands.clear()
         if self._reconnecting:
             return
         self._reconnecting = True
@@ -651,22 +652,11 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 return
             reported = response.state.reported or {}
             _LOGGER.debug("Shadow reported state for %s: %s", self.lvr_shadow_name, reported)
-            self._process_zone_state(reported, is_reported=True)
 
-            # The device may not have echoed its applied state back into `reported`
-            # yet (this device is known not to publish reported reliably). If
-            # `desired` differs from `reported`, it represents a more recent user
-            # intent that the device is already acting on. Processing it here
-            # prevents a brief incorrect state every time the periodic get_shadow
-            # fires: without this, reported→desired takes ~17 s (the shadow delta
-            # round-trip), causing a visible OFF→COOL flip every 5 minutes.
-            desired = response.state.desired or {}
-            if desired:
-                _LOGGER.debug(
-                    "Shadow GET also has desired state for %s – merging to avoid stale-reported flash: keys=%s",
-                    self.lvr_shadow_name, list(desired.keys()),
-                )
-                self._process_zone_state(desired, is_reported=False)
+            # The device may not have echoed its applied state back into
+            # `reported` yet, so `desired` is the more recent intent. Merge the
+            # two so entities never briefly show the stale value.
+            self._process_zone_state(_deep_merge(reported, response.state.desired or {}))
         except Exception as err:
             _LOGGER.error("Error processing shadow response: %s", err, exc_info=True)
 
@@ -682,16 +672,9 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
     def _on_shadow_updated(self, response) -> None:
         """Handle update_shadow_accepted – fired for any accepted shadow update.
 
-        When we publish a desired-state command, AWS IoT returns update/accepted
-        with state.desired set to our payload and state.reported absent.  Processing
-        the desired payload here confirms the shadow recorded the command and keeps
-        local state in sync without waiting for the device to report back.
-
-        When we publish a desired command, AWS IoT immediately echoes it back as
-        update/accepted with only state.desired set. This device does not reliably
-        publish a reported update after applying commands, so we treat this
-        AWS-accepted echo as confirmation — calling _process_zone_state with
-        is_reported=True clears pending command tracking within ~1 second.
+        Our own commands come back here with only state.desired set. That shows
+        the cloud recorded the command, not that the unit acted on it; this
+        device does not reliably publish `reported` after applying one.
         """
         try:
             _LOGGER.debug("Shadow update_accepted callback fired for %s", self.lvr_shadow_name)
@@ -704,19 +687,15 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                     "Shadow update_accepted reported keys for %s: %s",
                     self.lvr_shadow_name, list(reported.keys()),
                 )
-                self._process_zone_state(reported, is_reported=True)
+                self._process_zone_state(reported)
             else:
-                # No reported state – this is AWS IoT echoing back our own desired
-                # publish.  This device doesn't reliably publish a reported update
-                # after applying commands, so treat AWS accepting the desired state
-                # as confirmation that the command was recorded and will be applied.
                 desired = response.state.desired
                 if desired:
                     _LOGGER.debug(
-                        "Shadow update_accepted (desired-only) – treating as confirmation for %s: keys=%s",
+                        "Shadow update_accepted (desired-only) for %s: keys=%s",
                         self.lvr_shadow_name, list(desired.keys()),
                     )
-                    self._process_zone_state(desired, is_reported=True)
+                    self._process_zone_state(desired)
                 else:
                     _LOGGER.debug(
                         "update_shadow_accepted had no reported or desired state for %s",
@@ -878,26 +857,12 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             )
             self.async_update_listeners()
 
-    def _process_zone_state(self, reported: dict, is_reported: bool = False) -> None:
-        """Parse zone temperatures from shadow state and schedule HA updates.
-
-        Args:
-            is_reported: True only when ``reported`` came from a genuine
-                device-published `reported` block (GetShadow, or an
-                update/accepted that carried `reported`) rather than our own
-                `desired` publish being echoed back. Only in that case can
-                fields here be used to confirm a pending command was applied.
-        """
+    def _process_zone_state(self, reported: dict) -> None:
+        """Merge an LVR shadow update into local state and notify entities."""
         if isinstance(reported, dict):
             # Partial updates may carry only some keys of a nested block, so
             # merge blocks rather than replacing them (live.on would be lost).
-            merged = dict(self.lvr_reported)
-            for key, value in reported.items():
-                current = merged.get(key)
-                if isinstance(value, dict) and isinstance(current, dict):
-                    value = {**current, **value}
-                merged[key] = value
-            self.lvr_reported = merged
+            self.lvr_reported = _deep_merge(self.lvr_reported, reported)
         _LOGGER.debug(
             "Processing zone state for %s – top-level keys: %s",
             self.lvr_shadow_name,
@@ -926,8 +891,6 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
 
         # Merge incoming system user settings (Zone.user)
         if isinstance(user_dict, dict) and user_dict:
-            if is_reported:
-                self._confirm_from_reported("user", user_dict)
             self.user_data = {**self.user_data, **user_dict}
             _LOGGER.debug(
                 "Merged Zone.user settings for %s: %s",
@@ -937,8 +900,6 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         # Merge any incoming head data into the shared heads_data store
         for head_id, head_info in heads_dict.items():
             if isinstance(head_info, dict):
-                if is_reported:
-                    self._confirm_from_reported(f"head:{head_id}", head_info)
                 self.heads_data[head_id] = {
                     **self.heads_data.get(head_id, {}),
                     **head_info,
@@ -971,9 +932,6 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
                 if not isinstance(zone_info, dict):
                     _LOGGER.debug("Zone %s is not a dict – skipping", zone_id)
                     continue
-
-                if is_reported:
-                    self._confirm_from_reported(f"zone:{zone_id}", zone_info)
 
                 # Preserve previously known values for fields absent in a partial update
                 existing   = self.zone_data.get(zone_id, {})
@@ -1090,229 +1048,39 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         self.async_update_listeners()
 
     # ------------------------------------------------------------------
-    # Command verification
-    #
-    # A publish to `desired` can be silently dropped by the device (offline,
-    # busy, message lost) with no error anywhere in the AWS IoT round trip –
-    # the shadow update itself always succeeds since it only writes to the
-    # cloud document. The only proof a command actually took effect is the
-    # device echoing the same value back in a genuine `reported` block. This
-    # section tracks each published field, retries once if unconfirmed, and
-    # reverts the optimistic UI state (plus a notification) if it still isn't
-    # confirmed after the retry, so HA never keeps showing a state the unit
-    # never actually reached.
+    # Commands
     # ------------------------------------------------------------------
 
-    def _confirm_from_reported(self, prefix: str, data: dict) -> None:
-        """Clear pending-command tracking for fields confirmed by a genuine report.
+    async def _async_publish_desired(self, desired: dict) -> None:
+        """Write to the LVR shadow's desired state and wait for the publish ACK."""
+        def publish_sync() -> None:
+            from awscrt import mqtt
+            from awsiot import iotshadow
 
-        Args:
-            prefix: Namespace for the command key, e.g. ``"zone:ZONE_1"`` or
-                ``"user"``.
-            data:   The genuine ``reported`` sub-dict for that scope.
-        """
-        if not isinstance(data, dict):
-            return
-        for key, value in data.items():
-            cmd_key = f"{prefix}:{key}"
-            pending = self._pending_commands.get(cmd_key)
-            if pending is not None and pending["expected_value"] == value:
-                self._pending_commands.pop(cmd_key, None)
-                _LOGGER.debug("Command confirmed by device: %s = %s", cmd_key, value)
+            if self._shadow_client is None:
+                raise HomeAssistantError("Not connected to Milieu Labs")
 
-    def _schedule_verification(self, coro, name: str) -> None:
-        """Run a verification coroutine tied to this config entry's lifetime."""
-        if self.config_entry is not None:
-            self.config_entry.async_create_background_task(self.hass, coro, name)
-        else:
-            self.hass.async_create_task(coro, name=name)
-
-    async def _async_track_command(
-        self,
-        cmd_key: str,
-        expected_value,
-        republish,
-        description: str,
-        attempt: int = 1,
-    ) -> None:
-        """Wait for the device to confirm a command via shadow update/accepted, then retry once.
-
-        Args:
-            cmd_key:        Unique key for the field being changed, e.g.
-                             ``"zone:ZONE_1:userSetCoolSetPoint_dC"``.
-            expected_value: The raw shadow value we expect to see echoed back.
-            republish:      Zero-arg async callable that re-sends the same
-                             desired-state publish.
-            description:    Human-readable label used in debug logs.
-        """
-        self._command_seq += 1
-        token = self._command_seq
-        self._pending_commands[cmd_key] = {"token": token, "expected_value": expected_value}
-
-        await asyncio.sleep(COMMAND_VERIFY_TIMEOUT)
-
-        pending = self._pending_commands.get(cmd_key)
-        if pending is None or pending["token"] != token:
-            # Confirmed (or superseded by a newer command) – nothing to do.
-            return
-        # Use pop to avoid KeyError if the MQTT thread confirms between get() and here
-        self._pending_commands.pop(cmd_key, None)
-
-        if attempt < COMMAND_MAX_ATTEMPTS:
-            _LOGGER.debug(
-                "Command not confirmed by device within %ss – retrying: %s (expected %s)",
-                COMMAND_VERIFY_TIMEOUT, cmd_key, expected_value,
-            )
-            try:
-                await republish()
-            except Exception as err:
-                _LOGGER.debug("Retry publish failed for %s: %s", cmd_key, err)
-            await self._async_track_command(
-                cmd_key, expected_value, republish, description, attempt=attempt + 1,
-            )
-            return
-
-        # Device never echoed the command back, but it may have applied it silently.
-        # Don't revert or alert — keep the optimistic state so the UI stays consistent.
-        _LOGGER.debug(
-            "Command unconfirmed after %d attempt(s) – keeping optimistic state: %s (expected %s)",
-            COMMAND_MAX_ATTEMPTS, cmd_key, expected_value,
-        )
-
-    async def async_publish_zone_setpoint(
-        self, zone_id: str, key: str, value_celsius: float
-    ) -> None:
-        """Publish a zone setpoint change to the AWS IoT shadow desired state.
-
-        Args:
-            zone_id:       Shadow zone key, e.g. ``'ZONE_1'``.
-            key:           Setpoint field name, e.g. ``'userSetCoolSetPoint_dC'``.
-            value_celsius: New setpoint value in °C (will be converted to deci-°C).
-        """
-        value_dc = round(value_celsius * 10)
-        _LOGGER.debug(
-            "Publishing shadow update: %s.%s = %d dC (%.1f °C) for thing %s",
-            zone_id, key, value_dc, value_celsius, self.lvr_shadow_name,
-        )
-
-        previous_value = self.zone_data.get(zone_id, {}).get("raw", {}).get(key)
-
-        async def _publish() -> None:
-            def publish_sync() -> None:
-                from awscrt import mqtt
-                from awsiot import iotshadow
-
-                if self._shadow_client is None:
-                    raise RuntimeError("MQTT not connected – cannot publish shadow update")
-
-                future = self._shadow_client.publish_update_shadow(
-                    request=iotshadow.UpdateShadowRequest(
-                        thing_name=self.lvr_shadow_name,
-                        state=iotshadow.ShadowState(
-                            desired={"Zone": {"zones": {zone_id: {key: value_dc}}}}
-                        ),
-                    ),
-                    qos=mqtt.QoS.AT_LEAST_ONCE,
-                )
-                future.result(10)  # block up to 10 s for publish ACK
-
-            await self.hass.async_add_executor_job(publish_sync)
-
-        await _publish()
-
-        # Optimistically update local raw state so the UI reflects the change
-        zone_raw = self.zone_data.setdefault(zone_id, {}).setdefault("raw", {})
-        zone_raw[key] = value_dc
-        self.async_update_listeners()
-        _LOGGER.info(
-            "Shadow update published: zone=%s %s=%.1f °C (%d dC)",
-            zone_id, key, value_celsius, value_dc,
-        )
-
-        zone_name = self.zone_data.get(zone_id, {}).get("name", zone_id)
-        self._schedule_verification(
-            self._async_track_command(
-                cmd_key=f"zone:{zone_id}:{key}",
-                expected_value=value_dc,
-                republish=_publish,
-                description=(
-                    f"{zone_name}: {key} change to {value_celsius:.1f} °C "
-                    f"was not confirmed by the device."
+            self._shadow_client.publish_update_shadow(
+                request=iotshadow.UpdateShadowRequest(
+                    thing_name=self.lvr_shadow_name,
+                    state=iotshadow.ShadowState(desired=desired),
                 ),
-            ),
-            name=f"milieulabs_verify_zone_{zone_id}_{key}",
-        )
+                qos=mqtt.QoS.AT_LEAST_ONCE,
+            ).result(10)
 
-    async def async_publish_zone_desired(
-        self, zone_id: str, fields: dict
-    ) -> None:
-        """Publish arbitrary desired zone fields to the AWS IoT shadow.
+        await self.hass.async_add_executor_job(publish_sync)
+        _LOGGER.debug("Published to %s: %s", self.lvr_shadow_name, desired)
 
-        Args:
-            zone_id: Shadow zone key, e.g. ``'ZONE_1'``.
-            fields:  Dict of raw field names/values to write into desired state,
-                     e.g. ``{'state': 'OFF'}``.
-        """
-        _LOGGER.debug(
-            "Publishing desired zone fields for %s/%s: %s",
-            self.lvr_shadow_name, zone_id, fields,
-        )
+    async def async_publish_zone(self, zone_id: str, fields: dict) -> None:
+        """Publish raw zone fields, e.g. ``{'state': 'OFF'}``, and apply them locally."""
+        await self._async_publish_desired({"Zone": {"zones": {zone_id: fields}}})
 
-        previous_values = {
-            key: self.zone_data.get(zone_id, {}).get("raw", {}).get(key)
-            for key in fields
-        }
-        previous_zone_state = self.zone_data.get(zone_id, {}).get("zone_state")
-
-        async def _publish() -> None:
-            def publish_sync() -> None:
-                from awscrt import mqtt
-                from awsiot import iotshadow
-
-                if self._shadow_client is None:
-                    raise RuntimeError("MQTT not connected – cannot publish shadow update")
-
-                future = self._shadow_client.publish_update_shadow(
-                    request=iotshadow.UpdateShadowRequest(
-                        thing_name=self.lvr_shadow_name,
-                        state=iotshadow.ShadowState(
-                            desired={"Zone": {"zones": {zone_id: fields}}}
-                        ),
-                    ),
-                    qos=mqtt.QoS.AT_LEAST_ONCE,
-                )
-                future.result(10)
-
-            await self.hass.async_add_executor_job(publish_sync)
-
-        await _publish()
-
-        # Optimistically update local zone data so the UI reflects the change
-        if zone_id in self.zone_data:
+        zone = self.zone_data.get(zone_id)
+        if zone is not None:
             if "state" in fields:
-                self.zone_data[zone_id]["zone_state"] = fields["state"]
-            zone_raw = self.zone_data[zone_id].setdefault("raw", {})
-            zone_raw.update(fields)
+                zone["zone_state"] = fields["state"]
+            zone.setdefault("raw", {}).update(fields)
         self.async_update_listeners()
-        _LOGGER.info(
-            "Shadow desired published: zone=%s fields=%s",
-            zone_id, fields,
-        )
-
-        zone_name = self.zone_data.get(zone_id, {}).get("name", zone_id)
-
-        for key, value in fields.items():
-            self._schedule_verification(
-                self._async_track_command(
-                    cmd_key=f"zone:{zone_id}:{key}",
-                    expected_value=value,
-                    republish=_publish,
-                    description=(
-                        f"{zone_name}: {key} change to {value} was not confirmed by the device."
-                    ),
-                ),
-                name=f"milieulabs_verify_zone_{zone_id}_{key}",
-            )
 
     @property
     def system_user_mode(self) -> str:
@@ -1339,7 +1107,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         # entity would bounce back on until the unit reports that it stopped.
         if (
             self._off_commanded_at is not None
-            and time.monotonic() - self._off_commanded_at < COMMAND_VERIFY_TIMEOUT
+            and time.monotonic() - self._off_commanded_at < OFF_GRACE_S
         ):
             return mode
         live = self.lvr_reported.get("live")
@@ -1348,131 +1116,23 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
             return _STATUS_TO_USER_MODE.get(status, mode)
         return mode
 
-    def _record_commanded_mode(self, user_mode: str) -> None:
-        """Start the OFF grace period, or end it when another mode is sent."""
-        self._off_commanded_at = time.monotonic() if user_mode == "USER_OFF" else None
-
-    async def async_publish_head_mode(self, user_mode: str) -> None:
-        """Publish a userMode change to all heads in the AWS IoT shadow."""
-        _LOGGER.debug(
-            "Publishing head mode for %s: userMode=%s",
-            self.lvr_shadow_name, user_mode,
-        )
-        heads_payload = {head_id: {"userMode": user_mode} for head_id in self.heads_data}
-        if not heads_payload:
-            _LOGGER.warning("No heads known yet - cannot publish userMode")
-            return
-
-        previous_modes = {
-            head_id: head.get("userMode")
-            for head_id, head in self.heads_data.items()
-            if isinstance(head, dict)
-        }
-
-        async def _publish() -> None:
-            def publish_sync() -> None:
-                from awscrt import mqtt
-                from awsiot import iotshadow
-
-                if self._shadow_client is None:
-                    raise RuntimeError("MQTT not connected – cannot publish shadow update")
-
-                future = self._shadow_client.publish_update_shadow(
-                    request=iotshadow.UpdateShadowRequest(
-                        thing_name=self.lvr_shadow_name,
-                        state=iotshadow.ShadowState(
-                            desired={"Zone": {"heads": heads_payload}}
-                        ),
-                    ),
-                    qos=mqtt.QoS.AT_LEAST_ONCE,
-                )
-                future.result(10)
-
-            await self.hass.async_add_executor_job(publish_sync)
-
-        await _publish()
-
-        # Optimistically update all heads and user_data
-        for head in self.heads_data.values():
-            if isinstance(head, dict):
-                head["userMode"] = user_mode
-        self.user_data["userMode"] = user_mode
-        self._record_commanded_mode(user_mode)
-        self.async_update_listeners()
-        _LOGGER.info("Head mode published: userMode=%s", user_mode)
-
-        # Verification/revert only touches heads_data here – the user-level
-        # "userMode" field is separately tracked by async_publish_user_settings
-        # (always called alongside this from the climate entity), so it isn't
-        # duplicated/raced across two independent revert paths.
-        for head_id in heads_payload:
-            self._schedule_verification(
-                self._async_track_command(
-                    cmd_key=f"head:{head_id}:userMode",
-                    expected_value=user_mode,
-                    republish=_publish,
-                    description=(
-                        f"System mode change to {user_mode} was not confirmed "
-                        f"by the device (head {head_id})."
-                    ),
-                ),
-                name=f"milieulabs_verify_head_{head_id}_userMode",
-            )
-
     async def async_publish_user_settings(self, fields: dict) -> None:
-        """Publish arbitrary fields to desired.Zone.user in the AWS IoT shadow.
+        """Publish raw system fields, e.g. ``{'userSetCoolSetPoint_dC': 240}``.
 
-        Args:
-            fields: Dict of field names/values, e.g.
-                    ``{'userSetCoolSetPoint_dC': 240, 'userFanSpeed': 'FAN_SPEED_LOW'}``.
+        A userMode change also goes to every head, in the same message so the
+        unit never sees the two disagree.
         """
-        _LOGGER.debug(
-            "Publishing user settings for %s: %s",
-            self.lvr_shadow_name, fields,
-        )
+        desired: dict = {"user": fields}
+        user_mode = fields.get("userMode")
+        if user_mode is not None and self.heads_data:
+            desired["Zone"] = {
+                "heads": {head_id: {"userMode": user_mode} for head_id in self.heads_data}
+            }
+        await self._async_publish_desired(desired)
 
-        previous_values = {key: self.user_data.get(key) for key in fields}
-
-        async def _publish() -> None:
-            def publish_sync() -> None:
-                from awscrt import mqtt
-                from awsiot import iotshadow
-
-                if self._shadow_client is None:
-                    raise RuntimeError("MQTT not connected – cannot publish shadow update")
-
-                future = self._shadow_client.publish_update_shadow(
-                    request=iotshadow.UpdateShadowRequest(
-                        thing_name=self.lvr_shadow_name,
-                        state=iotshadow.ShadowState(
-                            desired={"user": fields}
-                        ),
-                    ),
-                    qos=mqtt.QoS.AT_LEAST_ONCE,
-                )
-                future.result(10)
-
-            await self.hass.async_add_executor_job(publish_sync)
-
-        await _publish()
-
-        # Optimistically update local user_data so UI reflects the change
         self.user_data.update(fields)
-        if "userMode" in fields:
-            self._record_commanded_mode(fields["userMode"])
+        if user_mode is not None:
+            for head in self.heads_data.values():
+                head["userMode"] = user_mode
+            self._off_commanded_at = time.monotonic() if user_mode == "USER_OFF" else None
         self.async_update_listeners()
-        _LOGGER.info("User settings published: %s", fields)
-
-        for key, value in fields.items():
-            self._schedule_verification(
-                self._async_track_command(
-                    cmd_key=f"user:{key}",
-                    expected_value=value,
-                    republish=_publish,
-                    description=(
-                        f"System setting '{key}' change to {value} was not "
-                        f"confirmed by the device."
-                    ),
-                ),
-                name=f"milieulabs_verify_user_{key}",
-            )

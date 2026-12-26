@@ -6,19 +6,20 @@ A custom [Home Assistant](https://www.home-assistant.io/) integration for Milieu
 
 - **Climate entities**
   - One climate entity per zone (on/off, target temperature / temperature range based on system mode).
-  - A main system climate entity for setting the overall HVAC mode (`Off`, `Cool`, `Heat`, `Heat/Cool`, `Dry`, `Fan only`) and fan mode.
+  - A main system climate entity for setting the overall HVAC mode (`Off`, `Cool`, `Heat`, `Heat/Cool`, `Dry`, `Fan only`) and fan mode. It also shows whether the unit is actively heating or cooling, follows changes made with the physical remote, and turns on in the last mode used.
 - **Sensors** (from the hub's onboard BME280 + air quality sensor)
-  - Humidity
-  - Pressure
-  - CO2
+  - Temperature, humidity and pressure
+  - CO2, VOC and air quality index
+  - Illuminance
+  - Diagnostics (disabled by default): Wi-Fi signal, battery voltage, board temperature
 - **Number entities**
-  - Per-zone temperature setpoints.
-- **Live updates** – zone and hub state is pushed via AWS IoT Device Shadow (MQTT), so changes made from the Milieu Labs app or device are reflected in Home Assistant in near real time, with no polling required.
+  - Cool and heat setpoints for each zone.
+- **Live updates** – zone and hub state is pushed via AWS IoT Device Shadow (MQTT), so changes made from the Milieu Labs app or device are reflected in Home Assistant in near real time. A full refresh every 5 minutes catches anything missed.
 - **Automatic re-authentication** – Cognito `id_token`s are refreshed transparently, and refreshed tokens are persisted to the config entry so reloads/restarts don't force you to log in again.
 
 ## Requirements
 
-- Home Assistant 2024.x or newer (uses the modern `ConfigEntry`/`DataUpdateCoordinator` APIs, including reauth flows).
+- A recent Home Assistant release. Tested on 2026.12; older versions lack climate and device registry APIs this integration uses.
 - A Milieu Labs account with at least one registered hub/LVR (Living Room) device.
 - Outbound network access from Home Assistant to:
   - AWS Cognito (`cognito-idp` / `cognito-identity`, `us-east-1`)
@@ -60,10 +61,11 @@ If your refresh token is ever revoked or expires, Home Assistant will prompt you
 |----------|----------------------------------|---------------------------------------------------|
 | `climate`| Zone climate (one per zone)      | On/off, target temperature or range               |
 | `climate`| System climate                   | Overall HVAC mode + fan mode                       |
-| `sensor` | Humidity                         | From hub BME280                                    |
-| `sensor` | Pressure                         | From hub BME280                                    |
-| `sensor` | CO2                               | From hub air quality sensor                         |
-| `number` | Zone setpoint (one per zone)      | Target temperature setpoint                         |
+| `sensor` | Temperature, humidity, pressure  | From hub BME280                                    |
+| `sensor` | CO2, VOC, air quality index      | From hub air quality sensor                        |
+| `sensor` | Illuminance                      | From hub light sensor                              |
+| `sensor` | Wi-Fi signal, battery voltage, board temperature | Diagnostic, disabled by default    |
+| `number` | Zone cool and heat setpoints     | Two per zone                                       |
 
 Zone entities are created dynamically the first time data for that zone is received from the device shadow.
 
