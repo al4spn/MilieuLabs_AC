@@ -27,6 +27,9 @@ SCAN_INTERVAL = timedelta(minutes=5)
 # entity does not bounce back on.
 OFF_GRACE_S = 60
 
+# The unit has been seen reporting a command up to 4 seconds after it was sent.
+STALE_REPORT_S = 10
+
 # AWS IoT MQTT settings
 # SECURITY: These endpoint and pool identifiers should not be committed to public repositories.
 MQTT_ENDPOINT = "a26d847kr7mqsh-ats.iot.us-east-1.amazonaws.com"

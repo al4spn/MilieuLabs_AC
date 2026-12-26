@@ -15,12 +15,14 @@ class _TokenExpiredError(Exception):
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_call_later
 from .const import (
     DOMAIN,
     HUB_STALE_AFTER_S,
     HUB_SENSOR_BLOCKS,
     SCAN_INTERVAL,
     OFF_GRACE_S,
+    STALE_REPORT_S,
     ClientId,
     MQTT_ENDPOINT, AWS_REGION, COGNITO_IDENTITY_POOL_ID, COGNITO_IDP,
 )
@@ -42,6 +44,15 @@ def _deep_merge(base: dict, override: dict) -> dict:
             value = _deep_merge(current, value)
         merged[key] = value
     return merged
+
+
+def _leaves(tree: dict, path: tuple = ()):
+    """Yield (path, value) for every non-dict value in a nested dict."""
+    for key, value in tree.items():
+        if isinstance(value, dict):
+            yield from _leaves(value, (*path, key))
+        else:
+            yield (*path, key), value
 
 
 class MilieulabsacCoordinator(DataUpdateCoordinator):
@@ -106,6 +117,9 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         self._token_lock = threading.Lock()
         # Monotonic time userMode last changed to off (see system_user_mode).
         self._off_since: float | None = None
+        # Recent commands per field, oldest first, as (monotonic time, value).
+        self._recent_commands: dict[tuple, list[tuple[float, object]]] = {}
+        self._cancel_recheck = None
 
         _LOGGER.debug("Milieulabs Coordinator initialized")
 
@@ -241,6 +255,9 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
         if self._token_refresh_task is not None:
             self._token_refresh_task.cancel()
             self._token_refresh_task = None
+        if self._cancel_recheck is not None:
+            self._cancel_recheck()
+            self._cancel_recheck = None
         connection = self._mqtt_connection
         self._mqtt_connection = None
         self._shadow_client = None
@@ -859,6 +876,7 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
 
     def _process_zone_state(self, reported: dict) -> None:
         """Merge an LVR shadow update into local state and notify entities."""
+        reported = self._without_stale_reports(reported)
         if isinstance(reported, dict):
             # Partial updates may carry only some keys of a nested block, so
             # merge blocks rather than replacing them (live.on would be lost).
@@ -1055,8 +1073,55 @@ class MilieulabsacCoordinator(DataUpdateCoordinator):
     # Commands
     # ------------------------------------------------------------------
 
+    def _without_stale_reports(self, state: dict) -> dict:
+        """Drop values from a command that a newer one has already replaced.
+
+        The unit takes a few seconds to report each command, so after two quick
+        changes the report of the first would undo the second. Only values we
+        sent ourselves are dropped; a change made elsewhere goes through.
+        """
+        cutoff = time.monotonic() - STALE_REPORT_S
+        self._recent_commands = {
+            path: recent
+            for path, commands in self._recent_commands.items()
+            if (recent := [c for c in commands if c[0] > cutoff])
+        }
+        stale = {
+            path
+            for path, value in _leaves(state)
+            if (commands := self._recent_commands.get(path))
+            and value != commands[-1][1]
+            and any(value == sent for _, sent in commands[:-1])
+        }
+        if not stale:
+            return state
+        _LOGGER.debug("Ignoring late reports of replaced commands: %s", stale)
+
+        # Someone may really have changed it back, so check once this settles.
+        if self._cancel_recheck is None:
+            self._cancel_recheck = async_call_later(
+                self.hass, STALE_REPORT_S, self._async_recheck
+            )
+
+        def prune(tree: dict, path: tuple = ()) -> dict:
+            return {
+                key: prune(value, (*path, key)) if isinstance(value, dict) else value
+                for key, value in tree.items()
+                if (*path, key) not in stale
+            }
+
+        return prune(state)
+
+    async def _async_recheck(self, _now) -> None:
+        self._cancel_recheck = None
+        await self.async_refresh()
+
     async def _async_publish_desired(self, desired: dict) -> None:
         """Write to the LVR shadow's desired state and wait for the publish ACK."""
+        now = time.monotonic()
+        for path, value in _leaves(desired):
+            self._recent_commands.setdefault(path, []).append((now, value))
+
         def publish_sync() -> None:
             from awscrt import mqtt
             from awsiot import iotshadow
